@@ -261,3 +261,11 @@ def test_missing_or_malformed_junit_does_not_replace_the_command_exit(gate, comm
     report = receipts(gate)[0]
     assert (report / "exit-code.txt").read_text().strip() == str(command_exit)
     assert (report / "junit.xml").read_text() == "<broken-report"
+
+
+def test_jenkinsfile_enables_parallel_checks():
+    jenkinsfile = ROOT / ".github/jenkins/Jenkinsfile"
+    if not jenkinsfile.exists():
+        pytest.skip("pipeline configuration is not included in public exports")
+    text = jenkinsfile.read_text(encoding="utf-8")
+    assert "parallelChecks: true" in text

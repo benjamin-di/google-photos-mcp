@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.14.8",
+  "version": "0.16.3",
   "state": {
     "change": "none",
     "from": "browser-sessions sqlite v2 with revocations and session_families (signin-window 0.10.0)",

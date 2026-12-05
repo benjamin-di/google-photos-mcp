@@ -464,7 +464,7 @@ server = [
 
 [[package]]
 name = "google-photos-mcp"
-version = "0.14.8"
+version = "0.16.3"
 source = { editable = "." }
 dependencies = [
     { name = "curl-cffi" },
@@ -497,7 +497,7 @@ requires-dist = [
     { name = "patchright", marker = "extra == 'login'", specifier = "==1.61.2" },
     { name = "pillow", specifier = ">=12.0" },
     { name = "playwright", marker = "extra == 'session'", specifier = ">=1.55" },
-    { name = "signin-window", extras = ["automation", "oidc"], specifier = ">=0.10.0,<0.11" },
+    { name = "signin-window", extras = ["automation", "oidc"], specifier = ">=0.17.1,<0.18" },
     { name = "tzdata", specifier = ">=2025.2" },
 ]
 provides-extras = ["session", "login"]
@@ -1528,16 +1528,16 @@ wheels = [
 
 [[package]]
 name = "signin-window"
-version = "0.10.0"
+version = "0.17.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "starlette" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9b/d1/47d42c9f1e00cedd11b8c7e52edb5bb9518b4a6b6a48cf90f29bc4890734/signin_window-0.10.0.tar.gz", hash = "sha256:5400bc0d35573eee47b6116500d1f66333b69f68f774fdf4e71fce2e9b86db69", size = 356645, upload-time = "2026-11-24T05:16:50.28Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3b/ea/b459ea79618de5c18aef07aab7396a0829af8beba5fccc873c7e3f775f72/signin_window-0.17.1.tar.gz", hash = "sha256:96ee2aa7e1f58917c3477ac06d4e3eae29c380b3914bd9fcdda732c592743c79", size = 402840, upload-time = "2026-11-29T11:18:03.184Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/72/77/6f8e4f9ea9d62dfa27d9fb5bde78bf4d14e98e1fe68164e0afbc80b0f651/signin_window-0.10.0-py3-none-any.whl", hash = "sha256:4696b920cbfa421c3b889ead6fed74c448e73858c8726f5ea5e8e4b448ba0f32", size = 168674, upload-time = "2026-11-24T05:16:49.216Z" },
+    { url = "https://files.pythonhosted.org/packages/36/44/59328e644b785a7203f66b05a61dc69a8fa1c61ae36fc252d50ae6ba39c5/signin_window-0.17.1-py3-none-any.whl", hash = "sha256:6aff0bbc8f016caf6028faaf45292edef3336db4bf31e6c4f67db311cae176c0", size = 188876, upload-time = "2026-11-29T11:18:01.995Z" },
 ]
 
 [package.optional-dependencies]
@@ -1547,6 +1547,7 @@ automation = [
 oidc = [
     { name = "authlib" },
     { name = "httpx2" },
+    { name = "joserfc" },
 ]
 
 [[package]]

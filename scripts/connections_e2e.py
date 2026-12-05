@@ -212,7 +212,7 @@ async def run():
                         "callbackURLs": [origin + "/connections/callback"],
                         "isPublic": True,
                         "pkceEnabled": True,
-                        "launchURL": origin + "/connections/",
+                        "launchURL": origin + "/",
                     },
                 )
 
@@ -311,7 +311,7 @@ async def run():
                         yield
 
                 app = Starlette(
-                    routes=[Mount("/connections", app=portal.app()), Mount("/connect", app=portal.viewer_app())],
+                    routes=[*portal.routes(), Mount("/connect", app=portal.viewer_app())],
                     lifespan=lifespan,
                 )
                 servers.append(serve(app, ui_port))
@@ -372,9 +372,9 @@ async def run():
 
                             await wait_for(registration_saved)
                             await context.clear_cookies()
-                            await page.goto(origin + "/connections/")  # signed out: straight to sign-in
+                            await page.goto(origin + "/")  # signed out: straight to sign-in
                             deadline = time.monotonic() + 30
-                            while page.url != origin + "/connections/":
+                            while page.url != origin + "/":
                                 assert time.monotonic() < deadline, "OIDC sign-in did not finish"
                                 button = page.get_by_role(
                                     "button", name=re.compile(r"^(Authenticate|Sign in|Allow|Authorize)$")
@@ -384,8 +384,8 @@ async def run():
                                 except BrowserTimeout:
                                     pass
                                 await asyncio.sleep(0.1)
-                            await page.wait_for_url(origin + "/connections/", timeout=20000)
-                            assert "Sign-in required" in await page.content()
+                            await page.wait_for_url(origin + "/", timeout=20000)
+                            assert "Sign-in needed" in await page.content()
                             used = await cdp.send(
                                 "WebAuthn.getCredentials", {"authenticatorId": authenticator["authenticatorId"]}
                             )
@@ -426,8 +426,8 @@ async def run():
                         synthetic.publish.set()
                         await wait_for(lambda: (paths.session("first") / "meta.json").exists())
                         page = await first.new_page()
-                        await page.goto(origin + "/connections/")
-                        await page.get_by_text("Connection saved", exact=True).wait_for()
+                        await page.goto(origin + "/")
+                        await page.get_by_text("Connected", exact=True).first.wait_for()
                         assert "fake-session-cookie" not in await page.content()
                         assert not (paths.session("second") / "meta.json").exists()
                         print("PASS: real viewer, reload, owner isolation and saving after page closure", flush=True)
@@ -465,8 +465,8 @@ async def run():
                         native_synthetic.publish.set()
                         await wait_for(lambda: read_snapshot(settings.session_dir).generation == 8)
                         native_page = await default.new_page()
-                        await native_page.goto(origin + "/connections/")
-                        await native_page.get_by_text("Connection saved", exact=True).wait_for()
+                        await native_page.goto(origin + "/")
+                        await native_page.get_by_text("Connected", exact=True).first.wait_for()
                         assert native_state.load("google").hold is None
                         assert (native_config.root / "session-keeper" / "google.json").read_bytes() == consumed
                         assert (native.profile / "synthetic-native-identity").read_text() == "accepted native profile"
@@ -512,7 +512,7 @@ async def run():
                         assert read_snapshot(settings.session_dir).generation == 8
                         native_synthetic.saving.clear()
                         native_synthetic.publish.clear()
-                        await native_page.goto(origin + "/connections/")
+                        await native_page.goto(origin + "/")
                         await native_page.get_by_role("button", name="Connect", exact=True).click()
                         await native_page.wait_for_url(origin + "/connect/*")
                         native_frame = native_page.frame_locator("iframe")

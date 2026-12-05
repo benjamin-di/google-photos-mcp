@@ -152,7 +152,7 @@ def link_path(link: dict) -> str:
 def owner_post(client, url, **kwargs):
     """Submit a current owner UI form; explicit data exercises stale forms."""
     if "data" not in kwargs:
-        page = client.get(url.rsplit("/", 1)[0] + "/")
+        page = client.get("/")
         match = re.search(r'<input type=hidden name=revision value="([^"]+)">', page.text)
         kwargs["data"] = {"revision": match[1]} if match else {}
     return client.post(url, **kwargs)
@@ -182,9 +182,9 @@ def test_the_link_is_for_the_callers_account_only(http, login):
     mine = tool(http, "photos_connect", "second")
     assert mine["account_id"] == "second" and mine["signed_in"] is False
     assert mine["expires_at"] is None and "nothing else" in mine["next_step"]
-    assert mine["url"] == "https://example.com/photos/connections/"
+    assert mine["url"] == "https://example.com/photos/"
     assert not FLOWS[0].relay.links("second")
-    assert tool(http, "photos_connect", "main")["url"].endswith("/connections/")
+    assert tool(http, "photos_connect", "main")["url"] == "https://example.com/photos/"
     assert tool(http, "photos_connect", "missing")["error"]["code"] == "account_not_connected"
     assert login.started == []  # making a link opens nothing
 
@@ -455,5 +455,23 @@ def test_link_requests_do_not_replace_owner_attempt_or_resume_disconnect(http, l
     assert login.closed == []
     assert owner_post(http, "/connections/disconnect", follow_redirects=False).status_code == 303
     recovery = tool(http, "photos_connect", "second")
-    assert recovery["url"].endswith("/connections/")
+    assert recovery["url"] == "https://example.com/photos/"
     assert http.get("/connections/status").json()["state"] == "disconnected"
+
+
+def test_canonical_root_home_and_legacy_redirects_leave_mcp_unaffected(http):
+    from signin_window.oidc import PAGE_HEADERS
+
+    home = http.get("/", follow_redirects=False)
+    assert home.status_code == 200
+    for name, value in PAGE_HEADERS.items():
+        assert home.headers[name] == value
+
+    for legacy in ("/connections", "/connections/"):
+        redirect = http.get(legacy, follow_redirects=False)
+        assert redirect.status_code == 308
+        assert redirect.headers["location"] == "/photos/"
+        assert redirect.headers["cache-control"] == "no-store"
+
+    assert tool(http, "photos_status", "second")["sign_in_links"] is True
+    assert http.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 401

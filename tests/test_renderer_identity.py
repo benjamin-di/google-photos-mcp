@@ -73,10 +73,10 @@ def test_home_auth_failure_notice_logout_and_freshness_pages(system):
     assert_identity(failed.text)
     assert client.get("/connections/status").status_code == 401
     assert sign_in(portal, provider, client).status_code == 303
-    home = client.get("/connections/")
+    home = client.get("/")
     assert home.status_code == 200
     assert_identity(home.text)
-    assert "Sign-in required" in home.text and "Example One" in home.text
+    assert "Sign-in needed" in home.text and "Example One" in home.text
     assert '<form method=post action="/connections/start">' in home.text
     assert 'name=revision value="initial"' in home.text
     refused = owner_post(
@@ -117,7 +117,7 @@ def test_auth_denials_clear_browser_session_and_render_one_footer(system, unmapp
     assert backend.started == []
     if unmapped:
         assert "This sign-in cannot manage a Google Photos connection" in denied.text
-        assert 'href="/connections/"' in denied.text
+        assert 'href="/"' in denied.text
         assert "unbound-subject" not in denied.text and "fake-oidc-access-token" not in denied.text
 
 
@@ -129,7 +129,7 @@ def test_connection_adapter_keeps_relay_controls_and_vendor_viewer(system):
     assert page.status_code == 200
     assert_identity(page.text)
     assert '"autoStart": true' in page.text and '"reconnect": true' in page.text
-    assert '"returnUrl": "/connections/"' in page.text
+    assert '"returnUrl": "/"' in page.text
     assert "Check the connection status before starting another sign-in" in page.text
     assert page.headers["cache-control"] == "no-store" and page.headers["referrer-policy"] == "no-referrer"
     assert page.headers["x-frame-options"] == "DENY"

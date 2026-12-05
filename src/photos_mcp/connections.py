@@ -9,14 +9,15 @@ import sqlite3
 from dataclasses import replace
 from urllib.parse import parse_qs, quote, urlsplit
 
-from signin_window.connections import disconnect_confirmation, timestamp
+from signin_window.connections import badge, disconnect_confirmation, timestamp
 from signin_window.connections import page as connection_page
 from signin_window.page import PageText
 from signin_window.relay import AttemptContext, Link
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from starlette.routing import Route
+from starlette.routing import Mount, Route
 
 from . import accounts
 from .connect import TEXT, ConnectFlow
@@ -36,14 +37,15 @@ class Connections:
         self.drain = lambda account: None
         self.prefix = urlsplit(config.public_url).path.rstrip("/")
         self.path = self.prefix + "/connections/"
-        self.auth = BrowserLogin(config, **({"clock": clock} if clock else {}), transport=oidc_transport)
+        self.auth = BrowserLogin(config, **({"clock": clock} if clock else {}), transport=oidc_transport, home="/")
+        self.home = self.auth.home
         # Every link is bound to the signed-in owner who just pressed Connect (authorize refuses any other), so the
         # window opens at once: the intro only matters for a link handed to someone.
         text = replace(
             TEXT,
             reconnect=True,
             auto_start=True,
-            return_url=self.path,
+            return_url=self.home,
             intro_html="Connect Google Photos for <b>{label}</b>. Your application keeps the verified connection.",
         )
         text = text.with_outcomes(failed=PageText().outcomes["failed"])
@@ -148,68 +150,207 @@ class Connections:
             return RedirectResponse(self.path + "login", status_code=303)
         revision = self.auth.store.control(person["account"])[0]
         status = self.status(person)
-        state = status["state"]
-        action = "Reconnect" if state in ("connected", "check_needed") else "Connect"
-        controls = self.form("start", action, revision)
-        if state in ("connecting", "saving"):
-            controls = (
-                f'<a class=button href="{html.escape(status["url"], quote=True)}">Continue sign-in</a>'
-                + self.form("start", "Start new sign-in", revision, replace=status["url"].rsplit("/", 1)[-1])
-                if state == "connecting"
-                else "<p>You can close this page while the connection is saved.</p>"
-            )
-        elif state == "disconnecting":
-            controls = self.form("disconnect", "Finish disconnecting", revision)
-        elif state == "recovery_required":
-            controls = "<p>Ask your administrator to repair this saved connection.</p>"
-        elif state == "setup_required":
-            controls = "<p>Ask your administrator to finish setting up this account.</p>"
-        elif state != "disconnected":
-            controls += self.form("disconnect", "Disconnect Google Photos", revision)
-        if status.get("managed"):
-            controls += "<p class=muted>Your saved browser profile is kept.</p>"
-        email = html.escape(
-            status.get("account")
-            or (
-                "Your Google account will appear after sign-in"
-                if state in ("connecting", "saving")
-                else "No Google account connected"
-            )
-        )
-        body = (
-            f"<article><h2>Google Photos</h2><p id=connection-state role=status>{html.escape(status['label'])}</p>"
-            f"<p>{email}</p>"
-            + (timestamp(status["verified_at"]) if status.get("verified_at") else "")
-            + f"<p>{html.escape(status.get('detail', ''))}</p>{controls}</article>"
-            "<p class=muted>Connecting Google Photos does not give an assistant permission to use it. "
-            "Assistant permissions are managed separately.</p>"
-            + self.form("logout", "Sign out of Connections", revision)
-        )
+        body = self._render_body(status, revision)
         return HTMLResponse(
             self.page(
-                "Google Photos connection",
-                "Signed in to Connections as " + person["name"],
+                "Google Photos",
+                f"Signed in as {person['name']}.",
                 body,
-                refresh=state in ("connecting", "saving"),
+                refresh=status["state"] in ("connecting", "saving"),
+                suite=self.auth.suite(request),
             ),
         )
+
+    def _render_body(self, status: dict, revision: str) -> str:
+        state = status["state"]
+        expected = status.get("account")
+        actual = status.get("signed_in_account")
+        wrong_account = bool(status.get("wrong_account"))
+
+        hero_actions = ""
+        secondary_cards: list[str] = []
+
+        if state == "connected":
+            status_badge = badge("Connected", "ok")
+            headline = f"<p><b>{html.escape(expected)}</b></p>" if expected else "<p><b>Connected</b></p>"
+            lead = '<p class="muted">Google Photos access is checked when used.</p>'
+            hero_actions = self.form("start", "Reconnect", revision, kind="secondary")
+            facts = [
+                f"<dt>Google account</dt><dd>{html.escape(expected)}</dd>" if expected else "",
+                "<dt>Status</dt><dd>Connected</dd>",
+            ]
+            details = (
+                '<article><h2>Connection details</h2><dl class="facts">'
+                + "".join(facts)
+                + "</dl>"
+                + (timestamp(status["verified_at"]) if status.get("verified_at") else "")
+                + self.form("disconnect", "Disconnect Google Photos", revision)
+                + "</article>"
+            )
+            secondary_cards.append(details)
+        elif state == "check_needed":
+            status_badge = badge("Attention needed", "warn")
+            headline = (
+                f"<p><b>{html.escape(expected)}</b></p>" if expected else "<p><b>Connection needs attention</b></p>"
+            )
+            lead = (
+                '<p class="muted">Connection needs attention. Reconnect to confirm your Google Photos sign-in. '
+                "Google Photos access is checked when used.</p>"
+            )
+            hero_actions = self.form("start", "Reconnect", revision, kind="primary")
+            facts = [
+                f"<dt>Google account</dt><dd>{html.escape(expected)}</dd>" if expected else "",
+                "<dt>Status</dt><dd>Attention needed</dd>",
+            ]
+            details = (
+                '<article><h2>Connection details</h2><dl class="facts">'
+                + "".join(facts)
+                + "</dl>"
+                + (timestamp(status["verified_at"]) if status.get("verified_at") else "")
+                + self.form("disconnect", "Disconnect Google Photos", revision)
+                + "</article>"
+            )
+            secondary_cards.append(details)
+        elif wrong_account:
+            status_badge = badge("Wrong account", "bad")
+            if expected:
+                headline = f"<p><b>Sign in with {html.escape(expected)}</b></p>"
+                if actual:
+                    lead = (
+                        f'<p class="muted">Currently signed in as {html.escape(actual)}. '
+                        f"Connect again and choose {html.escape(expected)}.</p>"
+                    )
+                else:
+                    lead = (
+                        f'<p class="muted">This connection is signed in to a different Google account. '
+                        f"Connect again and choose {html.escape(expected)}.</p>"
+                    )
+            else:
+                headline = "<p><b>We could not confirm the Google account</b></p>"
+                lead = '<p class="muted">Connect again with the Google account for this connection.</p>'
+            hero_actions = self.form("start", "Connect", revision, kind="primary")
+            facts = [
+                f"<dt>Expected Google account</dt><dd>{html.escape(expected or 'Not set')}</dd>",
+                f"<dt>Signed in as</dt><dd>{html.escape(actual)}</dd>" if actual else "",
+            ]
+            secondary_cards.append(
+                '<article><h2>Account check</h2><dl class="facts">'
+                + "".join(facts)
+                + '</dl><div class="callout warn"><p>Disconnecting does not change which Google account '
+                "this connection expects.</p></div>"
+                + self.form("disconnect", "Disconnect Google Photos", revision)
+                + "</article>"
+            )
+        elif state == "connecting":
+            status_badge = badge("Sign-in in progress", "info")
+            headline = f"<p><b>{html.escape(status['label'])}</b></p>"
+            lead = '<p class="muted">Your Google account will appear once sign-in finishes.</p>'
+            replace_id = status["url"].rsplit("/", 1)[-1]
+            hero_actions = (
+                f'<a class="button" href="{html.escape(status["url"], quote=True)}">Continue sign-in</a>'
+                + self.form("start", "Start new sign-in", revision, replace=replace_id, kind="secondary")
+            )
+            if expected:
+                secondary_cards.append(
+                    '<article><h2>Account details</h2><dl class="facts">'
+                    f"<dt>Expected Google account</dt><dd>{html.escape(expected)}</dd>"
+                    "</dl></article>"
+                )
+        elif state == "saving":
+            status_badge = badge("Saving…", "info")
+            headline = f"<p><b>{html.escape(status['label'])}</b></p>"
+            lead = '<p class="muted">You can close this page while the connection is saved.</p>'
+            if expected:
+                secondary_cards.append(
+                    '<article><h2>Account details</h2><dl class="facts">'
+                    f"<dt>Expected Google account</dt><dd>{html.escape(expected)}</dd>"
+                    "</dl></article>"
+                )
+        elif state == "disconnecting":
+            status_badge = badge("Disconnecting", "warn")
+            headline = "<p><b>Access stopped — finish disconnecting</b></p>"
+            lead = '<p class="muted">Finish disconnecting to remove the saved connection.</p>'
+            hero_actions = self.form("disconnect", "Finish disconnecting", revision, kind="danger")
+        elif state == "disconnected":
+            status_badge = badge("Disconnected", "neutral")
+            headline = "<p><b>Google Photos is disconnected</b></p>"
+            lead = '<p class="muted">Connect again when you want to use Google Photos.</p>'
+            hero_actions = self.form("start", "Connect", revision, kind="primary")
+            if expected:
+                secondary_cards.append(
+                    '<article><h2>Account details</h2><dl class="facts">'
+                    f"<dt>Expected Google account</dt><dd>{html.escape(expected)}</dd>"
+                    "</dl></article>"
+                )
+        elif state == "recovery_required":
+            status_badge = badge("Recovery required", "bad")
+            headline = "<p><b>Local connection recovery required</b></p>"
+            lead = '<p class="muted">Ask your administrator to repair this saved connection.</p>'
+        elif state == "setup_required":
+            status_badge = badge("Setup required", "warn")
+            headline = "<p><b>Account setup required</b></p>"
+            lead = '<p class="muted">Ask your administrator to finish setting up this account.</p>'
+        else:
+            status_badge = badge("Sign-in needed", "warn")
+            headline = "<p><b>Connect your Google Photos library</b></p>"
+            lead = (
+                f'<p class="muted">Sign in with {html.escape(expected)} to connect Google Photos.</p>'
+                if expected
+                else '<p class="muted">No Google account connected yet.</p>'
+            )
+            hero_actions = self.form("start", "Connect", revision, kind="primary")
+            account_step = (
+                f"Sign in to Google as <b>{html.escape(expected)}</b> using your password or verification code."
+                if expected
+                else "Sign in to your Google account using your password or verification code."
+            )
+            facts_html = (
+                f'<dl class="facts"><dt>Expected Google account</dt><dd>{html.escape(expected)}</dd></dl>'
+                if expected
+                else ""
+            )
+            secondary_cards.append(
+                "<article><h2>How to connect</h2>" + facts_html + '<ol class="steps">'
+                "<li>Open the secure sign-in window.</li>"
+                f"<li>{account_step}</li>"
+                "<li>Return here; the status updates on its own.</li>"
+                "</ol>" + self.form("disconnect", "Disconnect Google Photos", revision) + "</article>"
+            )
+
+        hero = (
+            '<section class="panel hero">'
+            f'<div class="card-head"><h2>Google Photos</h2>{status_badge}</div>'
+            f"{headline}{lead}" + (f'<div class="actions">{hero_actions}</div>' if hero_actions else "") + "</section>"
+        )
+        managed_note = (
+            '<div class="callout"><p>Your saved browser profile is kept.</p></div>' if status.get("managed") else ""
+        )
+        permission_note = (
+            '<div class="callout info"><p>Connecting Google Photos does not give an assistant permission to use it. '
+            "Assistant permissions are managed separately.</p></div>"
+        )
+        footer_actions = f'<div class="actions">{self.form("logout", "Sign out", revision, kind="quiet")}</div>'
+        return hero + "".join(secondary_cards) + managed_note + permission_note + footer_actions
 
     def status(self, person):
         try:
             account = accounts.load(self.settings, person["account"])
         except PhotosError:
             return {"state": "setup_required", "label": "Account setup required"}
+        expected = accounts.mask_email(account.email)
+        account_info = {"account": expected} if expected else {}
         _, suspended = self.auth.store.control(account.id)
         if recovery_required(self.auth.store, account.id):
-            return {"state": "recovery_required", "label": "Local connection recovery required"}
+            return {"state": "recovery_required", "label": "Local connection recovery required", **account_info}
         if suspended == 2:
             return {
                 "state": "disconnecting",
                 "label": "Access stopped — finish disconnecting",
                 "managed": not account.linked,
+                **account_info,
             }
         if publication_pending(self.auth.store, account.id):
-            return {"state": "saving", "label": "Finishing your saved connection", "url": self.path}
+            return {"state": "saving", "label": "Finishing your saved connection", "url": self.home, **account_info}
         pending = (
             None
             if account.id in self._draining_accounts
@@ -234,22 +375,32 @@ class Connections:
                 "label": "Saving connection" if saving else f"Sign-in in progress{view_note}",
                 "url": pending.url,
                 "layout": layout,
+                **account_info,
             }
         if suspended:
-            return {"state": "disconnected", "label": "Disconnected", "managed": not account.linked}
+            return {"state": "disconnected", "label": "Disconnected", "managed": not account.linked, **account_info}
         accounts.bind_from_keeper(self.settings, account)
         account = accounts.load(self.settings, account.id)
+        expected = accounts.mask_email(account.email)
+        account_info = {"account": expected} if expected else {}
         try:
             snapshot = read_snapshot(account.session_dir)
         except PhotosError:
-            return {"state": "not_connected", "label": "Sign-in required"}
+            return {"state": "not_connected", "label": "Sign-in needed", **account_info}
         keeper = accounts.keeper_status(account) or {}
         if keeper.get("generation") != snapshot.generation:
             keeper = {}
         if not account.email or snapshot.email.lower() != account.email.lower():
-            return {"state": "not_connected", "label": "We could not confirm the Google account"}
+            actual = accounts.mask_email(snapshot.email)
+            return {
+                "state": "not_connected",
+                "label": "Wrong Google account" if expected else "We could not confirm the Google account",
+                "wrong_account": True,
+                **account_info,
+                **({"signed_in_account": actual} if actual else {}),
+            }
         if keeper.get("state") == "signed_out":
-            return {"state": "not_connected", "label": "Sign-in required"}
+            return {"state": "not_connected", "label": "Sign-in needed", **account_info}
         clock = self.auth.store.clock()
         stale = clock - snapshot.verified_at > 3 * 3600 or snapshot.verified_at - clock > 300
         state = StateStore(account.state_dir, rpc_budget=account.rpc_budget, thumb_budget=account.thumb_budget)
@@ -258,8 +409,8 @@ class Connections:
             "state": "check_needed" if stale or rejected or keeper.get("state") == "error" else "connected",
             "label": "Connection needs attention"
             if stale or rejected or keeper.get("state") == "error"
-            else "Connection saved",
-            "account": accounts.mask_email(account.email),
+            else "Connected",
+            "account": expected,
             "verified_at": snapshot.describe()["verified_at"],
             "detail": "Google Photos access is checked when used.",
         }
@@ -297,12 +448,20 @@ class Connections:
                 person["account"], exclusive=True, timeout=0, lifecycle=True
             ):
                 if revision != [self.auth.store.control(person["account"])[0]]:
-                    return self.notice("This connection changed. Open the current connection before trying again.", 409)
+                    return self.notice(
+                        "This connection changed. Open the current connection before trying again.",
+                        409,
+                        request=request,
+                    )
                 return await action(request)
         except TimeoutError:
-            return self.notice("Another connection change is finishing. Retry shortly.", 409)
+            return self.notice("Another connection change is finishing. Retry shortly.", 409, request=request)
         except sqlite3.OperationalError:
-            return self.notice("Connection operations are still finishing. Open the current connection and retry.", 409)
+            return self.notice(
+                "Connection operations are still finishing. Open the current connection and retry.",
+                409,
+                request=request,
+            )
 
     async def start(self, request):
         return await self.mutate(request, self._start)
@@ -314,13 +473,13 @@ class Connections:
         try:
             account = accounts.load(self.settings, person["account"])
         except PhotosError:
-            return self.notice("Account setup is required.", 409)
+            return self.notice("Account setup is required.", 409, request=request)
         if recovery_required(self.auth.store, account.id):
             return JSONResponse({"error": "recovery_required"}, status_code=503)
         if self.auth.store.control(account.id)[1] == 2:
-            return self.notice("Confirm disconnect before starting another sign-in.", 409)
+            return self.notice("Confirm disconnect before starting another sign-in.", 409, request=request)
         if publication_pending(self.auth.store, account.id):
-            return self.notice("The saved connection is being recovered. Try again shortly.", 409)
+            return self.notice("The saved connection is being recovered. Try again shortly.", 409, request=request)
         if not self.auth.store.claim_owner(account.id, person["issuer"], person["sub"]):
             return Response(status_code=403)
         still_open = []
@@ -334,11 +493,17 @@ class Connections:
         if still_open:
             self._pending_close[account.id] = still_open
             return self.notice(
-                "The previous sign-in window is still closing. Wait a moment before starting a new sign-in.", 409
+                "The previous sign-in window is still closing. Wait a moment before starting a new sign-in.",
+                409,
+                request=request,
             )
         self._pending_close.pop(account.id, None)
         if pending_completed:
-            return self.notice("Your previous sign-in just completed. Return to Connections to check its status.", 409)
+            return self.notice(
+                "Your previous sign-in just completed. Return to Connections to check its status.",
+                409,
+                request=request,
+            )
         replace_id = getattr(request.state, "replace_id", None)
         signed_in = self.status(person)["state"] == "connected"
         deployment_ticket = None
@@ -357,16 +522,18 @@ class Connections:
                     or pre_target.state not in ("ready", "starting", "waiting")
                 ):
                     return self.notice(
-                        "This sign-in attempt is no longer active. Return to Connections to check its status.", 409
+                        "This sign-in attempt is no longer active. Return to Connections to check its status.",
+                        409,
+                        request=request,
                     )
             deployment = getattr(self.flow.relay, "deployment", None)
             if deployment is not None:
                 try:
                     deployment_ticket = deployment.ticket()
                 except Exception:
-                    return self.notice("This service is updating. Try again in a moment.", 503)
+                    return self.notice("This service is updating. Try again in a moment.", 503, request=request)
             if not self.flow.relay.reserve_slot(account.id):
-                return self.notice("A new sign-in could not be opened. Try again later.", 429)
+                return self.notice("A new sign-in could not be opened. Try again later.", 429, request=request)
             slot_reserved = True
             self._draining_accounts.add(account.id)
             draining_entered = True
@@ -381,11 +548,15 @@ class Connections:
                     or target_link.state not in ("ready", "starting", "waiting")
                 ):
                     return self.notice(
-                        "This sign-in attempt is no longer active. Return to Connections to check its status.", 409
+                        "This sign-in attempt is no longer active. Return to Connections to check its status.",
+                        409,
+                        request=request,
                     )
                 already_completed.discard(replace_id)
             if any(old.state == "saving" for old in previous):
-                return self.notice("A previous sign-in is still finishing. Wait a moment before trying again.", 409)
+                return self.notice(
+                    "A previous sign-in is still finishing. Wait a moment before trying again.", 409, request=request
+                )
             for old in previous:
                 old.closed = True
             completed = False
@@ -398,11 +569,15 @@ class Connections:
             if still_open:
                 self._pending_close[account.id] = still_open
                 return self.notice(
-                    "The previous sign-in window is still closing. Wait a moment before starting a new sign-in.", 409
+                    "The previous sign-in window is still closing. Wait a moment before starting a new sign-in.",
+                    409,
+                    request=request,
                 )
             if completed:
                 return self.notice(
-                    "Your previous sign-in just completed. Return to Connections to check its status.", 409
+                    "Your previous sign-in just completed. Return to Connections to check its status.",
+                    409,
+                    request=request,
                 )
             slot_reserved = False
             try:
@@ -411,6 +586,7 @@ class Connections:
                 return self.notice(
                     "A new sign-in could not be opened. Try again later.",
                     429 if error.code == "connect_limited" else 409,
+                    request=request,
                 )
             deployment_ticket = None
             created_link = next((x for x in self.flow.relay.links(account.id) if x.url == created["url"]), None)
@@ -468,7 +644,9 @@ class Connections:
         except Exception:
             if recovery_required(self.auth.store, account.id):
                 return JSONResponse({"error": "recovery_required"}, status_code=503)
-            return self.notice("Disconnect could not be confirmed. Open the current connection to retry.", 503)
+            return self.notice(
+                "Disconnect could not be confirmed. Open the current connection to retry.", 503, request=request
+            )
         open_ids = {item.id for item in still_open}
         for item in still_open:
             item.closed = True
@@ -497,31 +675,39 @@ class Connections:
             for item in settled_links:
                 settle_deployment(item)
         self.auth.store.set_control(account.id, 1)
-        return RedirectResponse(self.path, status_code=303)
+        return RedirectResponse(self.home, status_code=303)
 
     async def logout(self, request):
         return await self.auth.logout(request)
 
-    def notice(self, message, status):
-        return HTMLResponse(
-            self.page(
-                "Google Photos connection",
-                message,
-                f'<a class=button href="{html.escape(self.path, quote=True)}">Back to Connections</a>',
-            ),
-            status_code=status,
-        )
+    async def redirect_home(self, _request):
+        return RedirectResponse(self.home, status_code=308, headers={"cache-control": "no-store"})
 
-    def form(self, action, label, revision, *, replace=None):
-        kind = (
-            "danger"
-            if action == "disconnect"
-            else "quiet"
-            if action == "logout"
-            else "secondary"
-            if label in ("Reconnect", "Start new sign-in")
-            else "primary"
+    def notice(self, message, status, *, request=None):
+        tone = "bad" if status >= 500 else "warn"
+        label = "Unavailable" if status >= 500 else "Try again later" if status == 429 else "Action needed"
+        body = (
+            '<article><div class="card-head"><h2>Could not complete request</h2>'
+            + badge(label, tone)
+            + f"</div><p>{html.escape(message)}</p>"
+            + '<div class="actions">'
+            + f'<a class="button" href="{html.escape(self.home, quote=True)}">Back to Connections</a>'
+            + "</div></article>"
         )
+        suite = self.auth.suite(request) if request is not None else None
+        return HTMLResponse(self.page("Google Photos", "", body, suite=suite), status_code=status)
+
+    def form(self, action, label, revision, *, replace=None, kind=None):
+        if kind is None:
+            kind = (
+                "danger"
+                if action == "disconnect"
+                else "quiet"
+                if action == "logout"
+                else "secondary"
+                if label in ("Reconnect", "Start new sign-in")
+                else "primary"
+            )
         extra = f'<input type=hidden name=replace value="{html.escape(replace, quote=True)}">' if replace else ""
         form = (
             f'<form method=post action="{self.path}{action}">'
@@ -536,29 +722,38 @@ class Connections:
             )
         return form
 
-    def page(self, title, intro, body, *, refresh=False):
+    def page(self, title, intro, body, *, refresh=False, suite=None):
         return connection_page(
             title,
             body,
             intro=intro,
             refresh=refresh,
             login_url=self.path + "login",
+            suite=suite,
             **renderer_options(connection_page),
         )
 
     def app(self):
         portal = Starlette(
             routes=[
-                Route("/", self.index),
+                Route("/", self.redirect_home, methods=["GET"]),
                 Route("/status", self.api_status),
                 Route("/login", self.auth.login),
                 Route("/callback", self.auth.callback),
                 Route("/start", self.start, methods=["POST"]),
                 Route("/disconnect", self.disconnect, methods=["POST"]),
                 Route("/logout", self.logout, methods=["POST"]),
+                Route("/backchannel-logout", self.auth.backchannel_logout, methods=["POST"]),
             ]
         )
         return self.auth.middleware(portal)
+
+    def routes(self):
+        return [
+            Route("/", self.index, methods=["GET"], middleware=[Middleware(self.auth.middleware)]),
+            Route("/connections", self.redirect_home, methods=["GET"]),
+            Mount("/connections", app=self.app()),
+        ]
 
     def viewer_app(self):
         app = self.flow.app()

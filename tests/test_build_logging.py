@@ -216,7 +216,7 @@ def test_http_runner_preserves_logging_and_disables_url_access_logs(monkeypatch)
         server, "create_server", lambda **kwargs: SimpleNamespace(run=lambda **kwargs: calls.append(kwargs))
     )
     server.main([])
-    assert calls[0]["uvicorn_config"] == {"access_log": False, "log_config": None}
+    assert calls[0]["uvicorn_config"] == {"access_log": False, "log_config": None, "timeout_keep_alive": 65}
     assert calls[0]["show_banner"] is False
 
 

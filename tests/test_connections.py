@@ -43,7 +43,7 @@ def system(tmp_path):
     )
     provider, backend = Provider(), FakeLogin()
     portal = Connections(settings, backend, config, oidc_transport=provider.transport())
-    app = Starlette(routes=[Mount("/connections", app=portal.app()), Mount("/connect", app=portal.viewer_app())])
+    app = Starlette(routes=[*portal.routes(), Mount("/connect", app=portal.viewer_app())])
     with TestClient(app, base_url="https://example.com", follow_redirects=False) as client:
         yield portal, provider, backend, client, settings
 
@@ -62,11 +62,12 @@ def start(client):
 
 def test_oidc_pkce_server_side_state_and_owner_bound_mcp_links(system):
     portal, provider, backend, client, settings = system
-    signed_out = client.get("/connections/")
+    signed_out = client.get("/")
     assert signed_out.status_code == 303 and signed_out.headers["location"] == "/connections/login"
-    assert sign_in(portal, provider, client).status_code == 303
-    home = client.get("/connections/")
-    assert "Example One" in home.text and "Sign-in required" in home.text
+    signed_in = sign_in(portal, provider, client)
+    assert signed_in.status_code == 303 and signed_in.headers["location"] == "/"
+    home = client.get("/")
+    assert "Example One" in home.text and "Sign-in needed" in home.text
     assert "Example Two" not in home.text
     assert "Your saved browser profile is kept" not in home.text
     cookies = str(client.cookies)
@@ -135,7 +136,7 @@ def test_reload_reuses_attempt_and_logout_or_expiry_removes_access(system):
     assert client.post("/connections/logout", headers=origin).status_code == 200
     assert client.get(link + "/state").status_code == 404
     assert sign_in(portal, provider, client).status_code == 303
-    portal.auth.store.clock = lambda: time.time() + 901
+    portal.auth.store.clock = lambda: time.time() + portal.auth.config.session_max_age + 1
     assert client.get("/connections/status").status_code == 401
 
 
@@ -147,8 +148,8 @@ def test_disconnect_barrier_survives_restart_and_fences_old_completion(system):
     backend.forget = lambda account: (_ for _ in ()).throw(RuntimeError("fake transport failure"))
     failed = owner_post(client, "/connections/disconnect", headers={"origin": "https://example.com"})
     assert failed.status_code == 503
-    assert 'href="/connections/"' in failed.text
-    assert client.get("/connections/").status_code == 200
+    assert 'href="/"' in failed.text
+    assert client.get("/").status_code == 200
     assert owner_post(client, "/connections/start", headers={"origin": "https://example.com"}).status_code == 409
     replacement = Connections(settings, backend, portal.config, oidc_transport=provider.transport())
     assert not replacement.account_allowed("first")
@@ -176,18 +177,18 @@ def test_auth_config_and_return_destinations_fail_closed(system):
             connections=replace(portal.config, state_dir=settings.state_dir / "different"),
         )
     response = client.get("/connections/login?next=https://other.example.com")
-    assert client.get(path(provider.authorize(response.headers["location"]))).headers["location"] == "/connections/"
+    assert client.get(path(provider.authorize(response.headers["location"]))).headers["location"] == "/"
 
 
 def test_signed_administrator_claim_maps_existing_account_without_a_second_directory(system):
     portal, provider, backend, client, settings = system
     config = replace(portal.config, bindings={}, account_claim="account_alias")
     mapped = Connections(settings, backend, config, oidc_transport=provider.transport())
-    app = Starlette(routes=[Mount("/connections", app=mapped.app())])
+    app = Starlette(routes=mapped.routes())
     with TestClient(app, base_url="https://example.com", follow_redirects=False) as browser:
         provider.tamper = {"account_alias": "first"}
         assert sign_in(mapped, provider, browser).status_code == 303
-        assert "Example One" in browser.get("/connections/").text
+        assert "Example One" in browser.get("/").text
         assert owner_post(browser, "/connections/start", headers={"origin": "https://example.com"}).status_code == 303
         provider.tamper = {"account_alias": "../second"}
         assert sign_in(mapped, provider, browser).status_code == 403
@@ -208,7 +209,7 @@ def test_prefixed_proxy_login_preserves_only_the_owner_attempt_destination(syste
     settings = replace(settings, public_url=config.public_url)
     prefixed = Connections(settings, backend, config, oidc_transport=provider.transport())
     # The proxy strips /photos before forwarding; the browser retains that external prefix.
-    app = Starlette(routes=[Mount("/connections", app=prefixed.app()), Mount("/connect", app=prefixed.viewer_app())])
+    app = Starlette(routes=[*prefixed.routes(), Mount("/connect", app=prefixed.viewer_app())])
     with TestClient(app, base_url="https://example.com", follow_redirects=False) as browser:
         link = prefixed.flow.create(accounts.load(settings, "first"), signed_in=False)
         external = path(link["url"])
@@ -237,7 +238,7 @@ def test_returning_home_resumes_one_attempt_and_refreshes_during_save(system):
     portal, provider, backend, client, _ = system
     assert sign_in(portal, provider, client).status_code == 303
     url = start(client)
-    home = client.get("/connections/")
+    home = client.get("/")
     assert "Sign-in in progress" in home.text and "Continue sign-in" in home.text
     assert url in home.text and "data-refresh" in home.text and "refresh" not in home.headers
     origin = {"origin": "https://example.com"}
@@ -245,7 +246,7 @@ def test_returning_home_resumes_one_attempt_and_refreshes_during_save(system):
     attempt = next(iter(portal.flow.relay._links.values()))
     backend.states[attempt.window_id]["state"] = "saving"
     client.get(url + "/state")
-    home = client.get("/connections/")
+    home = client.get("/")
     assert "Saving connection" in home.text and "Continue sign-in" not in home.text
     assert "data-refresh" in home.text and "refresh" not in home.headers and len(backend.started) == 1
 
@@ -285,10 +286,10 @@ def test_default_owner_can_reconnect_without_changing_native_identity_or_storage
     write_meta_default(settings.session_dir)
     config = replace(portal.config, bindings={"subject-one": settings.default_account})
     managed = Connections(settings, backend, config, oidc_transport=provider.transport())
-    app = Starlette(routes=[Mount("/connections", app=managed.app()), Mount("/connect", app=managed.viewer_app())])
+    app = Starlette(routes=[*managed.routes(), Mount("/connect", app=managed.viewer_app())])
     with TestClient(app, base_url="https://example.com", follow_redirects=False) as browser:
         assert sign_in(managed, provider, browser).status_code == 303
-        home = browser.get("/connections/")
+        home = browser.get("/")
         assert "Connection needs attention" in home.text
         assert 'action="/connections/start"' in home.text and "Reconnect" in home.text
         entry = start(browser)
@@ -310,7 +311,7 @@ def test_default_owner_can_reconnect_without_changing_native_identity_or_storage
             owner_post(browser, "/connections/disconnect", headers={"origin": "https://example.com"}).status_code == 303
         )
         assert not managed.account_allowed(settings.default_account)
-        assert "browser profile is kept" in browser.get("/connections/").text
+        assert "browser profile is kept" in browser.get("/").text
         assert owner_post(browser, "/connections/start", headers={"origin": "https://example.com"}).status_code == 303
         assert not managed.account_allowed(settings.default_account)
         assert (settings.session_dir / "meta.json").exists()
@@ -452,8 +453,8 @@ def test_delayed_owner_forms_cannot_override_newer_disconnect_or_start(system):
     disconnected = portal.auth.store.control("first")
     stale = owner_post(client, "/connections/start", data={"revision": old}, headers={"origin": "https://example.com"})
     assert stale.status_code == 409
-    assert 'href="/connections/"' in stale.text
-    current = client.get("/connections/")
+    assert 'href="/"' in stale.text
+    current = client.get("/")
     assert current.status_code == 200
     assert f'name=revision value="{disconnected[0]}"' in current.text
     assert portal.auth.store.control("first") == disconnected
@@ -727,7 +728,7 @@ def test_start_new_sign_in_shows_view_layout_preserves_window_on_429_and_fences_
     origin = {"origin": "https://example.com"}
     first_path = start(client)
     assert client.post(first_path + "/start", json={"layout": "phone"}, headers=origin).status_code == 200
-    page = client.get("/connections/").text
+    page = client.get("/").text
     assert "Sign-in in progress (mobile view)" in page
     assert "Continue sign-in" in page
     assert "Start new sign-in" in page
@@ -752,4 +753,191 @@ def test_start_new_sign_in_shows_view_layout_preserves_window_on_429_and_fences_
     active_link = portal.flow.relay.links("first")[-1]
     active_link.state = "saving"
     assert owner_post(client, "/connections/start", headers=origin).status_code == 409
-    assert "Saving connection" in client.get("/connections/").text
+    assert "Saving connection" in client.get("/").text
+
+
+def test_connection_page_renders_kit_states_accounts_escaping_and_suite_switcher(system, monkeypatch):
+    import json
+    from datetime import UTC, datetime
+
+    from signin_window.state import atomic_private_write
+    from test_accounts import publish
+
+    from photos_mcp.connection_controls import recovery_path
+
+    portal, provider, backend, client, settings = system
+    assert sign_in(portal, provider, client).status_code == 303
+
+    # Without SIGNIN_WINDOW_SUITE, no app switcher is rendered.
+    not_connected = client.get("/")
+    assert not_connected.status_code == 200
+    assert 'class="suite-switch"' not in not_connected.text
+    assert '<section class="panel hero">' in not_connected.text
+    assert '<span class="badge warn">Sign-in needed</span>' in not_connected.text
+    assert '<ol class="steps">' in not_connected.text
+    assert '<form method=post action="/connections/start">' in not_connected.text
+    assert '<form method=post action="/connections/logout">' in not_connected.text
+    assert '<details class="manage">' in not_connected.text
+
+    # Connected state shows the masked Google account prominently in hero and facts.
+    publish(settings, "first", "first@example.com")
+    assert accounts.bind_email(settings, "first", "first@example.com")
+    meta = accounts.load(settings, "first").session_dir / "meta.json"
+    data = json.loads(meta.read_text())
+    data["verified_at"] = datetime.now(UTC).isoformat()
+    meta.write_text(json.dumps(data))
+    connected = client.get("/")
+    assert '<span class="badge ok">Connected</span>' in connected.text
+    assert "f•••@example.com" in connected.text
+    assert '<dl class="facts">' in connected.text
+    assert "<dt>Google account</dt><dd>f•••@example.com</dd>" in connected.text
+    assert "Reconnect" in connected.text
+    assert '<details class="manage">' in connected.text
+
+    # Wrong-account state makes both expected and signed-in Google accounts obvious.
+    data["email"] = "other@example.com"
+    meta.write_text(json.dumps(data))
+    wrong = client.get("/")
+    assert '<span class="badge bad">Wrong account</span>' in wrong.text
+    assert "Sign in with f•••@example.com" in wrong.text
+    assert "<dt>Expected Google account</dt><dd>f•••@example.com</dd>" in wrong.text
+    assert "<dt>Signed in as</dt><dd>o•••@example.com</dd>" in wrong.text
+    assert '<form method=post action="/connections/start">' in wrong.text
+
+    # Check-needed state uses warn badge and primary Reconnect action.
+    data["email"] = "first@example.com"
+    data["verified_at"] = "2020-01-01T00:00:00+00:00"
+    meta.write_text(json.dumps(data))
+    attention = client.get("/")
+    assert '<span class="badge warn">Attention needed</span>' in attention.text
+    assert "f•••@example.com" in attention.text
+    assert '<button class="primary">Reconnect</button>' in attention.text
+
+    # Disconnecting (suspended == 2) uses warn badge and danger Finish disconnecting form.
+    portal.auth.store.set_control("first", 2)
+    disconnecting = client.get("/")
+    assert '<span class="badge warn">Disconnecting</span>' in disconnecting.text
+    assert '<form method=post action="/connections/disconnect">' in disconnecting.text
+    assert '<button class="danger">Finish disconnecting</button>' in disconnecting.text
+
+    # Disconnected (suspended == 1) uses neutral badge and primary Connect form without disconnect disclosure.
+    portal.auth.store.set_control("first", 1)
+    disconnected = client.get("/")
+    assert '<span class="badge">Disconnected</span>' in disconnected.text
+    assert '<form method=post action="/connections/start">' in disconnected.text
+    assert '<details class="manage">' not in disconnected.text
+
+    # Recovery required uses bad badge.
+    marker = recovery_path(portal.auth.store, "first")
+    atomic_private_write(marker, b"recovery_required\n")
+    recovery = client.get("/")
+    assert '<span class="badge bad">Recovery required</span>' in recovery.text
+    marker.unlink()
+    portal.auth.store.set_control("first", 0)
+
+    # Suite directory enabled: switcher appears on signed-in home & notice, filtered by group; absent on 403 refusal.
+    suite_json = json.dumps(
+        {
+            "name": "Connect",
+            "apps": [
+                {
+                    "label": "Photos",
+                    "url": "https://example.com/",
+                    "section": "Accounts",
+                    "description": "Google Photos library",
+                    "groups": ["photos-users"],
+                },
+                {
+                    "label": "Shop",
+                    "url": "https://shop.example.com/",
+                    "section": "Accounts",
+                    "description": "Orders and basket",
+                    "groups": ["photos-users"],
+                },
+                {
+                    "label": "Admin",
+                    "url": "https://admin.example.com/",
+                    "section": "Workspaces",
+                    "description": "Restricted",
+                    "groups": ["other-group"],
+                },
+            ],
+        }
+    )
+    monkeypatch.setenv("SIGNIN_WINDOW_SUITE", suite_json)
+    suite_portal = Connections(settings, backend, portal.config, oidc_transport=provider.transport())
+    suite_app = Starlette(routes=[*suite_portal.routes(), Mount("/connect", app=suite_portal.viewer_app())])
+    with TestClient(suite_app, base_url="https://example.com", follow_redirects=False) as browser:
+        provider.tamper = {"name": '<script>alert("xss")</script>'}
+        assert sign_in(suite_portal, provider, browser).status_code == 303
+        home = browser.get("/")
+        assert home.status_code == 200
+        assert 'class="suite-switch"' in home.text
+        assert "https://shop.example.com/" in home.text
+        assert "https://admin.example.com/" not in home.text
+        assert '<script>alert("xss")</script>' not in home.text
+        assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in home.text
+
+        # Signed-in 409 notice carries the suite switcher and warn badge.
+        stale = owner_post(
+            browser, "/connections/start", data={"revision": "stale"}, headers={"origin": "https://example.com"}
+        )
+        assert stale.status_code == 409
+        assert 'class="suite-switch"' in stale.text
+        assert '<span class="badge warn">Action needed</span>' in stale.text
+
+        # Unmapped 403 refusal clears session and omits the suite switcher.
+        provider.tamper = {"sub": "unbound-subject"}
+        refused = sign_in(suite_portal, provider, browser, subject="unbound-subject")
+        assert refused.status_code == 403
+        assert '<span class="badge bad">Access refused</span>' in refused.text
+        assert 'class="suite-switch"' not in refused.text
+
+
+def test_canonical_root_home_headers_legacy_redirects_and_prg_flows(system):
+    from signin_window.oidc import PAGE_HEADERS
+
+    portal, provider, backend, client, settings = system
+    signed_out = client.get("/")
+    assert signed_out.status_code == 303 and signed_out.headers["location"] == "/connections/login"
+    for name, value in PAGE_HEADERS.items():
+        assert signed_out.headers[name] == value
+
+    for legacy in ("/connections", "/connections/"):
+        redirect = client.get(legacy)
+        assert redirect.status_code == 308
+        assert redirect.headers["location"] == "/"
+        assert redirect.headers["cache-control"] == "no-store"
+
+    callback = sign_in(portal, provider, client)
+    assert callback.status_code == 303 and callback.headers["location"] == "/"
+
+    home = client.get("/")
+    assert home.status_code == 200
+    for name, value in PAGE_HEADERS.items():
+        assert home.headers[name] == value
+
+    disconnected = owner_post(client, "/connections/disconnect", headers={"origin": "https://example.com"})
+    assert disconnected.status_code == 303 and disconnected.headers["location"] == "/"
+
+    # Prefixed public URL keeps legacy redirects, callback, and PRG redirects on the prefixed root.
+    prefixed_config = replace(portal.config, public_url="https://example.com/photos")
+    prefixed_settings = replace(settings, public_url=prefixed_config.public_url)
+    prefixed = Connections(prefixed_settings, backend, prefixed_config, oidc_transport=provider.transport())
+    prefixed_app = Starlette(routes=[*prefixed.routes(), Mount("/connect", app=prefixed.viewer_app())])
+    with TestClient(prefixed_app, base_url="https://example.com", follow_redirects=False) as browser:
+        for legacy in ("/connections", "/connections/"):
+            redirect = browser.get(legacy)
+            assert redirect.status_code == 308
+            assert redirect.headers["location"] == "/photos/"
+            assert redirect.headers["cache-control"] == "no-store"
+        login_res = browser.get("/connections/login")
+        cb_path = path(provider.authorize(login_res.headers["location"])).removeprefix("/photos")
+        cb_res = browser.get(cb_path)
+        assert cb_res.status_code == 303 and cb_res.headers["location"] == "/photos/"
+        prefixed_home = browser.get("/")
+        assert prefixed_home.status_code == 200
+        for name, value in PAGE_HEADERS.items():
+            assert prefixed_home.headers[name] == value
+        disc = owner_post(browser, "/connections/disconnect", headers={"origin": "https://example.com"})
+        assert disc.status_code == 303 and disc.headers["location"] == "/photos/"

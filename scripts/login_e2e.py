@@ -239,7 +239,7 @@ async def exercise() -> int:
     await serve(Starlette(routes=[Mount("/photos", app=inner)], lifespan=lifespan), mcp_port)
 
     link = await asyncio.to_thread(mcp_call, f"{base}/mcp", "photos_connect")
-    assert link["account_id"] == "e2e" and link["url"] == f"{base}/connections/", link
+    assert link["account_id"] == "e2e" and link["url"] == f"{base}/", link
     print("link made for the caller's account")
 
     async with async_playwright() as pw:

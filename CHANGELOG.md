@@ -3,6 +3,63 @@
 All notable changes are recorded here. This project follows
 Semantic Versioning.
 
+## [0.16.3] - 2026-11-29
+
+### Fixed
+
+- Mount `POST /connections/backchannel-logout` (`self.auth.backchannel_logout`) on the photos Connections portal so Pocket ID OIDC Back-Channel Logout requests reach `signin-window` instead of returning `404`.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 0.16.2.
+
+## [0.16.2] - 2026-11-29
+
+### Fixed
+
+- Upgrade `signin-window[oidc]` to `>=0.17.1,<0.18` for 12-hour browser sessions, atomic per-state pending OIDC login tracking, and OIDC Back-Channel Logout (`/connections/backchannel-logout`).
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 0.16.1.
+
+## [0.16.1] - 2026-11-27
+
+### Changed
+
+- Keep HTTP keep-alive connections open for 65 seconds in uvicorn (`timeout_keep_alive=65`) so reverse proxies can reuse idle upstream connections without closing races.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.16.0; saved sessions, account controls and configuration formats are unchanged.
+
+## [0.16.0] - 2026-11-27
+
+### Changed
+
+- Serve the browser home page at canonical root `/` using `signin-window` `0.15.0` (`BrowserAuth(..., home="/")`), while keeping OIDC (`/connections/login`, `/connections/callback`, `/connections/logout`), POST action routes, `/mcp`, `/connect`, `/uploads`, and `/downloads` unchanged.
+- Redirect legacy `GET /connections` and `GET /connections/` requests to `/` with `308 Permanent Redirect` (`Cache-Control: no-store`) and point post-action redirects and back links to `/`.
+
+### Upgrade
+
+- Action required: none. Existing Pocket ID client callbacks (`/connections/callback`) are unchanged; old `/connections/` bookmarks redirect automatically.
+- Rollback: compatible with `v0.15.0`.
+
+## [0.15.0] - 2026-11-27
+
+### Changed
+
+- Redesign the Google Photos Connections pages on `signin-window` 0.13.0 with the shared component kit: a status card, account facts, connection steps, and matching dark and phone layouts. Routes, forms and sign-in window handling are unchanged.
+- Show the optional app switcher when `SIGNIN_WINDOW_SUITE` is configured.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.14.8; no storage, route or wire-format changes.
+
 ## [0.14.8] - 2026-11-24
 
 ### Changed

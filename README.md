@@ -535,7 +535,7 @@ docker exec photos-mcp photos-mcp admin account remove second   # also asks the 
 ## Signing in with a link
 
 With the login service and a public address, a person connects their own Google account
-through **My connections**, at `<PHOTOS_CONNECTIONS_PUBLIC_URL>/connections/`. They sign in to their
+through **My connections**, at `<PHOTOS_CONNECTIONS_PUBLIC_URL>/` (with `/connections` and `/connections/` redirecting there). They sign in to their
 identity provider in their own browser, then connect, reconnect or disconnect their
 own Google Photos account. Pocket ID works as a standard OIDC provider; another provider
 with the same signed claims can use the same interface.
@@ -607,7 +607,7 @@ and their formats stay valid. See [Connections setup and recovery](docs/CONNECTI
   and retain no provider OAuth tokens. Wrong users and expired sessions receive no account
   details; signing out also closes their existing viewer. POST and WebSocket requests require
   the exact public Origin. Pages are not cached and capability URLs are not sent as referrers.
-- **Your proxy routes only the UI exceptions.** Forward `/connections/`, its exact
+- **Your proxy routes only the UI exceptions.** Forward `/`, `/connections`, `/connections/`, its exact
   `login`, `callback`, `status`, `start`, `disconnect` and `logout` children, and the existing
   `/connect/<id>` shapes without injecting a backend bearer. Keep `/mcp` behind the existing
   MCP admission policy. The application validates its own browser identity; proxy identity

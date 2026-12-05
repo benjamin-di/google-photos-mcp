@@ -557,3 +557,87 @@ def test_disconnect_during_refresh_cannot_record_signed_in(paths, tmp_path):
     assert keeper.refresh_one("second") is None
     assert paths.keeper("second") == original
     assert controls.control("second")[1] == 2
+
+
+def test_patchright_lock_matches_login_lock_and_uv_closure():
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("export_patchright_lock", root / "scripts/export-patchright-lock.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    uv_lock = root / "uv.lock"
+    login_lock = root / "requirements-login.lock"
+    patchright_lock = root / "requirements-patchright.lock"
+
+    expected = module.render_patchright_lock(uv_lock, login_lock)
+    assert patchright_lock.read_text(encoding="utf-8") == expected, (
+        "requirements-patchright.lock is stale: run make lock"
+    )
+
+    closure = module.patchright_closure(uv_lock)
+    login_blocks = module.parse_lock_blocks(login_lock)
+    patchright_blocks = module.parse_lock_blocks(patchright_lock)
+
+    assert "patchright" in patchright_blocks
+    assert "signin-window" not in patchright_blocks
+    assert set(patchright_blocks) == closure
+    for name, (req_spec, hashes) in patchright_blocks.items():
+        assert login_blocks[name] == (req_spec, hashes), name
+        assert hashes, name
+
+
+def test_dockerfile_login_caches_patchright_chromium_before_login_lock():
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile.login").read_text(encoding="utf-8")
+
+    copy_patchright = dockerfile.index("COPY requirements-patchright.lock /tmp/requirements-patchright.lock")
+    install_patchright = dockerfile.index(
+        "uv pip install --system --compile-bytecode --require-hashes -r /tmp/requirements-patchright.lock"
+    )
+    install_chromium = dockerfile.index("patchright install --with-deps chromium")
+    copy_login = dockerfile.index("COPY requirements-login.lock /tmp/requirements-login.lock")
+    install_login = dockerfile.index(
+        "uv pip install --system --compile-bytecode --require-hashes -r /tmp/requirements-login.lock"
+    )
+
+    assert copy_patchright < install_patchright < install_chromium < copy_login < install_login
+    for required in (
+        "apt-get upgrade",
+        "sha256sum --check --status",
+        "embed-build-identity.py",
+        "python -m signin_window.browser install-policy",
+        "/usr/local/bin/browser-node",
+        "USER 1000:1000",
+        "HEALTHCHECK",
+    ):
+        assert required in dockerfile, required
+
+
+@pytest.mark.parametrize("filename", ["Dockerfile", "Dockerfile.deps", "Dockerfile.login"])
+def test_dockerfiles_mount_uv_cache_for_every_uv_pip_install(filename):
+    path = Path(__file__).resolve().parents[1] / filename
+    lines = path.read_text(encoding="utf-8").splitlines()
+    instructions: list[str] = []
+    current = ""
+    for line in lines:
+        stripped = line.strip()
+        if not current and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            current += stripped[:-1] + " "
+        else:
+            instructions.append((current + stripped).strip())
+            current = ""
+    if current:
+        instructions.append(current.strip())
+
+    uv_runs = [inst for inst in instructions if inst.startswith("RUN ") and "uv pip install" in inst]
+    assert uv_runs, f"expected at least one uv pip install RUN in {filename}"
+    for inst in uv_runs:
+        assert "--mount=type=cache,target=/root/.cache/uv" in inst, f"missing uv cache mount in {filename}: {inst}"
+        if filename == "Dockerfile.login":
+            assert "UV_CACHE_DIR=/root/.cache/uv" in inst, (
+                f"Dockerfile.login sets HOME=/home/login and must point uv at /root/.cache/uv: {inst}"
+            )

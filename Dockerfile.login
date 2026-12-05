@@ -51,13 +51,20 @@ RUN curl --fail --silent --show-error --location \
       "noVNC-${NOVNC_VERSION}/vnc.html" \
  && rm /tmp/novnc.tar.gz
 
-# Locked dependencies first, so a code-only release reuses the Chromium layer.
-COPY requirements-login.lock /tmp/requirements-login.lock
-RUN uv pip install --system --compile-bytecode --require-hashes -r /tmp/requirements-login.lock \
+# Patchright and its Chromium binary first, so updates to signin-window or other login dependencies reuse this layer.
+COPY requirements-patchright.lock /tmp/requirements-patchright.lock
+RUN --mount=type=cache,target=/root/.cache/uv \
+    UV_CACHE_DIR=/root/.cache/uv uv pip install --system --compile-bytecode --require-hashes -r /tmp/requirements-patchright.lock \
  && patchright install --with-deps chromium \
- && rm -rf /var/lib/apt/lists/* /tmp/requirements-login.lock \
+ && rm -rf /var/lib/apt/lists/* /tmp/requirements-patchright.lock \
  && useradd --uid 1000 --home-dir /home/login --shell /usr/sbin/nologin login \
  && install -d -o 1000 -g 1000 -m 0700 /home/login /profiles /sessions
+
+# Remaining locked login dependencies on top of the cached Chromium layer.
+COPY requirements-login.lock /tmp/requirements-login.lock
+RUN --mount=type=cache,target=/root/.cache/uv \
+    UV_CACHE_DIR=/root/.cache/uv uv pip install --system --compile-bytecode --require-hashes -r /tmp/requirements-login.lock \
+ && rm -f /tmp/requirements-login.lock
 
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE NOTICE THIRD_PARTY_NOTICES ./
@@ -68,8 +75,9 @@ ARG VCS_REF
 # The managed Chromium policy (signin-window's) that keeps a sign-in window from local files, DevTools, downloads and
 # offers to save the password (every account's profile and snapshot lives in this container); the service opens no
 # window without it (src/photos_login/window.py).
-RUN python /tmp/embed-build-identity.py "$VERSION" "$VCS_REF" \
- && uv pip install --system --compile-bytecode --no-deps . \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    python /tmp/embed-build-identity.py "$VERSION" "$VCS_REF" \
+ && UV_CACHE_DIR=/root/.cache/uv uv pip install --system --compile-bytecode --no-deps . \
  && python -m signin_window.browser install-policy \
  && rm -rf /app/src
 

@@ -68,11 +68,11 @@ def test_unmapped_account_denial_clears_session_and_keeps_safe_return_link(monke
     monkeypatch.setattr(ui, "BUILD", IDENTITY)
 
     async def accepted(self, request):
-        return RedirectResponse("/connections/", status_code=303)
+        return RedirectResponse("/", status_code=303)
 
     monkeypatch.setattr(BrowserAuth, "callback", accepted)
     login = BrowserLogin.__new__(BrowserLogin)
-    login.home = '/connections/?fake="<tag>'
+    login.home = '/?fake="<tag>'
     login.mapped = lambda _: None
     request = SimpleNamespace(session={"sub": "fake-private-subject", "token": "fake-private-token"})
     response = asyncio.run(login.callback(request))

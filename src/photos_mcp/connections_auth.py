@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from signin_window.connections import page
+from signin_window.connections import badge, page
 from signin_window.oidc import BrowserAuth, OIDCConfig
 from signin_window.oidc import BrowserStore as SessionStore
 from signin_window.state import atomic_private_write
@@ -180,7 +180,7 @@ class BrowserStore(SessionStore):
 
 
 class BrowserLogin(BrowserAuth):
-    def __init__(self, config: ConnectionsConfig, *, clock=time.time, transport=None):
+    def __init__(self, config: ConnectionsConfig, *, clock=time.time, transport=None, home: str = "/"):
         self.bindings_config = config
         controls = BrowserStore(config.state_dir / "connections", clock=clock)
         super().__init__(
@@ -196,6 +196,7 @@ class BrowserLogin(BrowserAuth):
             ),
             clock=clock,
             transport=transport,
+            home=home,
             **renderer_options(BrowserAuth),
         )
         self.store = controls
@@ -213,6 +214,8 @@ class BrowserLogin(BrowserAuth):
             "issuer": data.get("issuer"),
             "sub": sub,
             "name": data.get("name") or "Your account",
+            "label": data.get("label"),
+            "groups": list(data.get("groups", ())),
             "account": account,
         }
 
@@ -228,10 +231,14 @@ class BrowserLogin(BrowserAuth):
             return HTMLResponse(
                 page(
                     "This sign-in cannot manage a Google Photos connection",
+                    '<article><div class="card-head"><h2>Access not available</h2>'
+                    + badge("Access refused", "bad")
+                    + "</div>"
                     "<p>Sign in with the account that manages this connection, "
                     "or ask your administrator to check access.</p>"
-                    f'<a class=button href="{html.escape(self.home, quote=True)}">Back to Connections</a>'
-                    + ("" if options else footer_html()),
+                    '<div class="actions">'
+                    f'<a class="button" href="{html.escape(self.home, quote=True)}">Back to Connections</a>'
+                    "</div></article>" + ("" if options else footer_html()),
                     **options,
                 ),
                 status_code=403,

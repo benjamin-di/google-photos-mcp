@@ -351,9 +351,10 @@ def test_additive_publication_migration_on_copied_synthetic_controls(tmp_path):
     original.set_control("main", 0)
     epoch = original.control("main")[0]
     copied_folder = tmp_path / "copy"
-    copied_folder.mkdir()
+    copied_folder.mkdir(mode=0o700)
     with original.db() as source, sqlite3.connect(copied_folder / original.path.name) as target:
         source.backup(target)
+    (copied_folder / original.path.name).chmod(0o600)
     copied = BrowserStore(copied_folder)
     for store in (original, copied):
         with (

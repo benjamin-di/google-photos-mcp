@@ -452,7 +452,7 @@ def create_server(
         registry.admission = ConnectionAdmission(portal.auth.store)
         portal.drain = registry.admission.drain
         mcp.connections_ui = portal
-        mcp._additional_http_routes.append(Mount("/connections", app=portal.app()))
+        mcp._additional_http_routes.extend(portal.routes())
         mcp._additional_http_routes.append(Mount("/connect", app=portal.viewer_app()))
     gate = Gate(UPLOAD_CONCURRENCY)  # uploads at once on this server, by links and photos_upload alike
     links: UploadLinks | None = None
@@ -844,7 +844,7 @@ def create_server(
                     except PhotosError:
                         pass
                 return {
-                    "url": portal.config.public_url.rstrip("/") + "/connections/",
+                    "url": portal.config.public_url.rstrip("/") + "/",
                     "expires_at": None,
                     "account_id": account.id,
                     "signed_in": signed_in,
@@ -914,7 +914,7 @@ def _main(argv: list[str] | None = None) -> None:
         host=args.host,
         port=args.port,
         show_banner=False,
-        uvicorn_config={"access_log": False, "log_config": None},
+        uvicorn_config={"access_log": False, "log_config": None, "timeout_keep_alive": 65},
         middleware=[ASGIMiddleware(Admission, gate=deployment)],
         **HTTP_OPTIONS,
     )
