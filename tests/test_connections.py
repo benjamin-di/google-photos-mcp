@@ -63,7 +63,7 @@ def start(client):
 def test_oidc_pkce_server_side_state_and_owner_bound_mcp_links(system):
     portal, provider, backend, client, settings = system
     signed_out = client.get("/")
-    assert signed_out.status_code == 303 and signed_out.headers["location"] == "/connections/login"
+    assert signed_out.status_code == 303 and signed_out.headers["location"] == "/connections/login?automatic=1"
     signed_in = sign_in(portal, provider, client)
     assert signed_in.status_code == 303 and signed_in.headers["location"] == "/"
     home = client.get("/")
@@ -899,7 +899,7 @@ def test_canonical_root_home_headers_legacy_redirects_and_prg_flows(system):
 
     portal, provider, backend, client, settings = system
     signed_out = client.get("/")
-    assert signed_out.status_code == 303 and signed_out.headers["location"] == "/connections/login"
+    assert signed_out.status_code == 303 and signed_out.headers["location"] == "/connections/login?automatic=1"
     for name, value in PAGE_HEADERS.items():
         assert signed_out.headers[name] == value
 

@@ -63,15 +63,15 @@ wheels = [
 
 [[package]]
 name = "authlib"
-version = "1.8.0"
+version = "1.9.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "joserfc" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f1/51/bc1729d3cfdc214b4935f4e886e4dd443c3065fd8e1e66423fe84b490f81/authlib-1.8.0.tar.gz", hash = "sha256:f3ecd5f1da737262fb53bf1a4d95c4ea1ad9dd509316587a255c99ab1838a4f0", size = 177759, upload-time = "2026-08-30T12:12:34.833Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fe/90/66bac4268b50e1c8add4ee9a3173aaf978d211c882db059feaa3cb3d7f3b/authlib-1.9.11.tar.gz", hash = "sha256:be5949a75d1b6c561098f2d4c79bba58ccfd162efdf94848331378c75de99636", size = 184519, upload-time = "2026-12-02T15:18:09.582Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b8/c6/6f124bcfbbfb20fba22c939b4e43a06dccfc0e1ca20e5634ca573cb1e271/authlib-1.8.0-py2.py3-none-any.whl", hash = "sha256:88aebbd9af6757e14e912d5dc007ae1dc1f3e27e3b2152ce7c552ee2c3b3c121", size = 260804, upload-time = "2026-08-30T12:12:33.162Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/76/ed78e62e0a85214b7f951c68491125581d6eca945c868e78f7e08e6ef5f8/authlib-1.9.11-py2.py3-none-any.whl", hash = "sha256:d1948a155562ffe4090ff68f3475d1708f141fc3774ae7d45ccfb3fdaa8fa5b0", size = 267900, upload-time = "2026-12-02T15:18:08.333Z" },
 ]
 
 [[package]]
@@ -464,7 +464,7 @@ server = [
 
 [[package]]
 name = "google-photos-mcp"
-version = "0.16.3"
+version = "0.16.5"
 source = { editable = "." }
 dependencies = [
     { name = "curl-cffi" },
@@ -497,7 +497,7 @@ requires-dist = [
     { name = "patchright", marker = "extra == 'login'", specifier = "==1.61.2" },
     { name = "pillow", specifier = ">=12.0" },
     { name = "playwright", marker = "extra == 'session'", specifier = ">=1.55" },
-    { name = "signin-window", extras = ["automation", "oidc"], specifier = ">=0.17.1,<0.18" },
+    { name = "signin-window", extras = ["automation", "oidc"], specifier = ">=0.21.0,<0.22" },
     { name = "tzdata", specifier = ">=2025.2" },
 ]
 provides-extras = ["session", "login"]
@@ -1528,16 +1528,16 @@ wheels = [
 
 [[package]]
 name = "signin-window"
-version = "0.17.1"
+version = "0.21.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "starlette" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3b/ea/b459ea79618de5c18aef07aab7396a0829af8beba5fccc873c7e3f775f72/signin_window-0.17.1.tar.gz", hash = "sha256:96ee2aa7e1f58917c3477ac06d4e3eae29c380b3914bd9fcdda732c592743c79", size = 402840, upload-time = "2026-11-29T11:18:03.184Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/45/4a/924f467fe7f87b9ec6f15b4c90dbba3f668bcc9eae72e65601c7eceebc91/signin_window-0.21.0.tar.gz", hash = "sha256:cd17adf90bb7f9d83ad18708eff0beb71ab33b229b141ba2c26bbc5f69990ec6", size = 422383, upload-time = "2026-12-12T10:18:16.305Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/36/44/59328e644b785a7203f66b05a61dc69a8fa1c61ae36fc252d50ae6ba39c5/signin_window-0.17.1-py3-none-any.whl", hash = "sha256:6aff0bbc8f016caf6028faaf45292edef3336db4bf31e6c4f67db311cae176c0", size = 188876, upload-time = "2026-11-29T11:18:01.995Z" },
+    { url = "https://files.pythonhosted.org/packages/33/11/0f9fc86dc21700c1ece80d5e4bf38bac2f8de05068584cc0188d1d07ca4a/signin_window-0.21.0-py3-none-any.whl", hash = "sha256:0e39fc658960e11f35e57a5bb9f0021cd4137f61eef11faf2694fc67b266dee1", size = 193864, upload-time = "2026-12-12T10:18:14.992Z" },
 ]
 
 [package.optional-dependencies]

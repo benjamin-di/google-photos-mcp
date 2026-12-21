@@ -241,7 +241,9 @@ def test_double_cancellation_cannot_drain_a_surviving_window_writer(tmp_path, sc
             await asyncio.sleep(0)  # First cancel enters _in_thread's wait for the writer.
             assert window.cancelled.is_set() and not window.task.done()
             held()
-            await asyncio.wait_for(windows.close_all(), 2)  # Lifespan sends the second cancel.
+            # The watchdog now coalesces cancellation. Simulate a separate task supervisor.
+            window.task.cancel()
+            await asyncio.wait_for(windows.close_all(), 2)
             assert window.task.done() and window.task.cancelling() == 2
             assert window.state == "cancelled"
             assert display_stopped.is_set() and not ended.is_set()
@@ -364,6 +366,7 @@ def test_runner_exit_after_loop_shutdown_keeps_durable_unknown_work(gate):
         with windows._guard:
             windows._reap()
         await asyncio.sleep(0)
+        window.task.cancel()  # Independent event-loop shutdown after the watchdog.
         await asyncio.wait_for(windows.close_all(), 2)
         assert window.task.done()
         # Event-loop shutdown can also cancel the worker future. It cannot stop

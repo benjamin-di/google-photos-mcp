@@ -25,9 +25,9 @@ attrs==26.1.0 \
     #   jsonschema
     #   jsonschema-path
     #   referencing
-authlib==1.8.0 \
-    --hash=sha256:88aebbd9af6757e14e912d5dc007ae1dc1f3e27e3b2152ce7c552ee2c3b3c121 \
-    --hash=sha256:f3ecd5f1da737262fb53bf1a4d95c4ea1ad9dd509316587a255c99ab1838a4f0
+authlib==1.9.11 \
+    --hash=sha256:be5949a75d1b6c561098f2d4c79bba58ccfd162efdf94848331378c75de99636 \
+    --hash=sha256:d1948a155562ffe4090ff68f3475d1708f141fc3774ae7d45ccfb3fdaa8fa5b0
     # via
     #   fastmcp-slim
     #   signin-window
@@ -877,9 +877,9 @@ secretstorage==3.5.0 ; sys_platform == 'linux' \
     --hash=sha256:0ce65888c0725fcb2c5bc0fdb8e5438eece02c523557ea40ce0703c266248137 \
     --hash=sha256:f04b8e4689cbce351744d5537bf6b1329c6fc68f91fa666f60a380edddcd11be
     # via keyring
-signin-window==0.17.1 \
-    --hash=sha256:6aff0bbc8f016caf6028faaf45292edef3336db4bf31e6c4f67db311cae176c0 \
-    --hash=sha256:96ee2aa7e1f58917c3477ac06d4e3eae29c380b3914bd9fcdda732c592743c79
+signin-window==0.21.0 \
+    --hash=sha256:0e39fc658960e11f35e57a5bb9f0021cd4137f61eef11faf2694fc67b266dee1 \
+    --hash=sha256:cd17adf90bb7f9d83ad18708eff0beb71ab33b229b141ba2c26bbc5f69990ec6
     # via google-photos-mcp
 sse-starlette==3.5.0 \
     --hash=sha256:3e6e1070df3f0f5d9cea81496de92dbb72f6721871d99748ece67441dd8b7997 \

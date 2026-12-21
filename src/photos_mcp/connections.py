@@ -7,7 +7,7 @@ import html
 import re
 import sqlite3
 from dataclasses import replace
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from signin_window.connections import badge, disconnect_confirmation, timestamp
 from signin_window.connections import page as connection_page
@@ -147,7 +147,7 @@ class Connections:
     async def index(self, request):
         person = self.auth.identity(request)
         if not person:  # an unmapped person is refused at the callback, so this cannot loop
-            return RedirectResponse(self.path + "login", status_code=303)
+            return self.auth.entry(request)
         revision = self.auth.store.control(person["account"])[0]
         status = self.status(person)
         body = self._render_body(status, revision)
@@ -765,9 +765,7 @@ class Connections:
                 match = re.fullmatch(pattern, scope["path"])
                 if match and not self.auth.identity(request):
                     destination = self.prefix + "/connect/" + match.group(1)
-                    redirect = RedirectResponse(
-                        self.path + "login?next=" + quote(destination, safe=""), status_code=303
-                    )
+                    redirect = self.auth.entry(request, next=destination)
                     return await redirect(scope, receive, send)
             await app(scope, receive, send)
 

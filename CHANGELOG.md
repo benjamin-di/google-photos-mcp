@@ -3,6 +3,28 @@
 All notable changes are recorded here. This project follows
 Semantic Versioning.
 
+## [0.16.5] - 2026-12-14
+
+### Security
+
+- Upgrade `Authlib` from `1.8.0` to `>=1.9.0` to address CVE-2026-96760.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with previous version.
+
+## [0.16.4] - 2026-12-12
+
+### Fixed
+
+- Open the application directly through ordinary single sign-on and keep it signed out after local logout until the user starts sign-in again.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 0.16.3. Restore the preceding application and its locked dependencies together.
+
 ## [0.16.3] - 2026-11-29
 
 ### Fixed
