@@ -825,9 +825,9 @@ secretstorage==3.5.0 ; sys_platform == 'linux' \
     --hash=sha256:0ce65888c0725fcb2c5bc0fdb8e5438eece02c523557ea40ce0703c266248137 \
     --hash=sha256:f04b8e4689cbce351744d5537bf6b1329c6fc68f91fa666f60a380edddcd11be
     # via keyring
-signin-window==1.0.0 \
-    --hash=sha256:1cc6cd7b03984d1c568743bd2cf69747c80b582cea890dcab8fe2d347f32aadc \
-    --hash=sha256:86a23817c390047fc1f1797e374fa854ae4b2ac9c7afc85b01901c80aae448f7
+signin-window==1.1.0 \
+    --hash=sha256:553a65ad1f456dd43ac61fcc4ee6253e2b4090feb1d0c2dc908988c6bd88e2a0 \
+    --hash=sha256:a08c32da37d1a6a1ff9d52fce443d868ce0fdf9348feb263a9288f6814931306
     # via google-photos-mcp
 sse-starlette==3.5.0 \
     --hash=sha256:3e6e1070df3f0f5d9cea81496de92dbb72f6721871d99748ece67441dd8b7997 \

@@ -403,7 +403,8 @@ def test_busy_cancel_and_the_start_limit(http, login):
     assert http.post(path + "/cancel").status_code == 204
     assert login.closed == ["login-00000000000"]
     assert http.get(path + "/state").json()["state"] == "cancelled"
-    for _ in range(relay_module.Relay.__init__.__kwdefaults__["max_starts"] - 2):
+    # The busy refusal opened nothing and does not count.
+    for _ in range(relay_module.Relay.__init__.__kwdefaults__["max_starts"] - 1):
         http.post(path + "/start", json={})
         http.post(path + "/cancel")
     assert http.post(path + "/start", json={}).json()["state"] == "cancelled"  # used up
