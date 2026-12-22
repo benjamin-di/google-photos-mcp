@@ -127,8 +127,9 @@ class UploadLinks:
     # -- links --------------------------------------------------------------------------------------------------
 
     def create(self, svc: PhotosService, album_id: str | None = None) -> dict[str, Any]:
-        """A link that adds to ``svc``'s account (the caller's), into ``album_id`` when given (checked now)."""
-        album = svc.album(album_id) if album_id is not None else None
+        """A link that adds to ``svc``'s account (the caller's), into ``album_id`` when given (checked now:
+        an album other people see is refused)."""
+        album = svc.private_album(album_id) if album_id is not None else None
         account = svc.account.id if svc.account is not None else None
         now = self._clock()
         with self._lock:

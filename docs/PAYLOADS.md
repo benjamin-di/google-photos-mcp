@@ -1,12 +1,8 @@
 # Payload map: MCP tools → Google Photos web RPCs
 
-> **photos-mcp note.** This research predates photos-mcp (it was written for the project it is based on). Tool names map as
-> follows: `list_library` → `photos_list`, `search` → `photos_search`, `list_albums` →
-> `photos_albums`, `get_album` → `photos_list(source="album")`, `get_media_info` →
-> `photos_get`, `get_media` → `photos_view` / `photos_contact_sheet`.
-> `download_media` and `get_storage_quota` are gone (no tool); uploads (`photos_upload`,
-> `photos_upload_link`) are photos-mcp's own, see "Uploads"; deleting (`photos_delete`, `photos_restore`,
-> `photos_album_delete`) is in "Deleting". gpwc is vendored under
+> **photos-mcp note.** This research predates photos-mcp (it was written for the project it is based on). Uploads
+> (`photos_upload`, `photos_upload_link`) are photos-mcp's own, see "Uploads"; deleting (`photos_delete`,
+> `photos_restore`, `photos_album_delete`) is in "Deleting". gpwc is vendored under
 > `src/photos_mcp/vendor/gpwc/`; the transport now uses curl_cffi, not `requests`.
 > RPC ids, payloads and field paths below are current; pacing, error handling and
 > caching follow README.md, which is authoritative where they differ.
@@ -47,15 +43,14 @@ Line numbers below refer to those two commits.
 
 | MCP tool | RPC id | request `data` (exactly as sent) | exists in | response fields used |
 |---|---|---|---|---|
-| `list_library` | `lcxiM` | `[page_id, null, page_size, null, 1, 1]` — last element is the source: `1` library only, `2` archive, `3` both. We send `1`. | gpwc `payloads.GetLibraryPageByTakenDate` (`payloads.py` L26-45); GPTK `getItemsByTakenDate` (`api.ts` L114-136) | `data[0]` items (newest-first by taken date), `data[1]` next page id, `data[2]` last item timestamp (`parser.py` L68-80, `parser.ts` L61-67) |
-| `list_library` / `search` / `get_album` — filenames | `EWgK9e` | `[[[[[k1], [k2], …]], [[null×24, [], null×10, []]]]]` (i.e. `[[[keys], [flags]]]` with `keys = [[k1], [k2], …]`) | gpwc `payloads.GetBatchMediaInfo` (`payloads.py` L142-160); GPTK `getBatchMediaInfo` (`api.ts` L657-675) | `data[0][1]` = list of `[media_key, [_, _, description, filename, _, _, taken_ts, tz_offset, upload_ts, size_bytes, …]]` (`parser.py` L521-545, `parser.ts` L222-235). List/search/album items carry no filename, so each page costs one extra POST with the page's keys. GPTK sends up to 5000 keys per call (`api-utils-default-presets.ts`); we send ≤ 50 per call and cache results per key; a failure leaves `filename` null. |
-| `search` | `EzkLib` | `[query, null, page_id]` | gpwc `payloads.GetSearchPage` (`payloads.py` L66-82); GPTK `search` (`api.ts` L154-169) | `data[0]` items, `data[1]` next page id (`parser.py` L83-93). Items have the same layout as `lcxiM` items (`parser.ts` uses one `libraryItemParse` for both). This is Google's own search (people / places / things / text); no client-side filtering. |
-| `list_albums` | `Z5xsfc` | `[page_id, null, null, null, 1, null, null, 100, [2], 5]` | gpwc `payloads.GetAlbumsPage` (`payloads.py` L328-344); GPTK `getAlbums` (`api.ts` L275-290) | `data[0]` albums, `data[1]` next page id. Album: `[0]` album key, `[1][0]` cover thumbnail base URL, `[-1]["72930366"][1]` title, `…[3]` item count, `…[4]` is shared, `…[5]` auth key (`parser.ts` L108-121, `parser.py` L241-268). `list_albums` follows `next page id` until exhausted (100 albums per POST). |
-| `get_album` | `snAcKc` | `[album_key, page_id, null, auth_key]` | gpwc `payloads.GetAlbumPage` (`payloads.py` L347-364); GPTK `getAlbumPage` (`api.ts` L292-308) | `data[1]` items, `data[2]` next page id, `data[3]` album meta: `[3][1]` title, `[3][21]` item count, `[3][19]` auth key (`parser.py` L425-453, `parser.ts` L197-213). Album items share the list layout (`albumItemParse`, `parser.ts` L147-161). |
-| `get_media_info` | `fDcn4b` **and** `VrseUb`, batched in **one** POST | `fDcn4b`: `[media_key, 1, null, null, 1]` · `VrseUb`: `[media_key, null, null, null, null]` | gpwc `payloads.GetItemInfoExt` (`payloads.py` L123-139) and `payloads.GetItemInfo` (L103-120); GPTK `getItemInfoExt` (`api.ts` L639-655) and `getItemInfo` (L621-637) | see the field map below |
-| `get_media` | `VrseUb` → thumbnail base URL → plain `GET` on that URL with a size suffix | `[media_key, null, null, null, null]` | gpwc `GetItemInfo`; thumbnail URL at `data[12]` (`parser.py` L218, `parser.ts` L324) | see "Thumbnails and downloads" below |
-| `download_media` | `VrseUb` + `fDcn4b` (one POST) → plain `GET` on the download URL | as above | gpwc `GetItemInfo` gives `data[7]` = original-file download URL and `data[1]` = download URL (`parser.py` L206-207, `parser.ts` L310-311); `fDcn4b` `data[0][2]` gives the filename to save as | see below |
-| `get_storage_quota` | `EzwWhf` | `[]` | gpwc `payloads.GetStorageQuota` (`payloads.py` L429-443); GPTK `getStorageQuota` (`api.ts` L451-462) | `data[6][0]` total used bytes, `data[6][1]` total available bytes, `data[6][3]` bytes used by Photos (`parser.py` L548-560, `parser.ts` L342-348) |
+| `photos_list` | `lcxiM` | `[page_id, null, page_size, null, 1, 1]` — last element is the source: `1` library only, `2` archive, `3` both. We send `1`. | gpwc `payloads.GetLibraryPageByTakenDate` (`payloads.py` L26-45); GPTK `getItemsByTakenDate` (`api.ts` L114-136) | `data[0]` items (newest-first by taken date), `data[1]` next page id, `data[2]` last item timestamp (`parser.py` L68-80, `parser.ts` L61-67) |
+| `photos_list` / `photos_search` / `photos_list(source=album)` — filenames | `EWgK9e` | `[[[[[k1], [k2], …]], [[null×24, [], null×10, []]]]]` (i.e. `[[[keys], [flags]]]` with `keys = [[k1], [k2], …]`) | gpwc `payloads.GetBatchMediaInfo` (`payloads.py` L142-160); GPTK `getBatchMediaInfo` (`api.ts` L657-675) | `data[0][1]` = list of `[media_key, [_, _, description, filename, _, _, taken_ts, tz_offset, upload_ts, size_bytes, …]]` (`parser.py` L521-545, `parser.ts` L222-235). List/search/album items carry no filename, so each page costs one extra POST with the page's keys. GPTK sends up to 5000 keys per call (`api-utils-default-presets.ts`); we send ≤ 50 per call and cache results per key; a failure leaves `filename` null. |
+| `photos_search` | `EzkLib` | `[query, null, page_id]` | gpwc `payloads.GetSearchPage` (`payloads.py` L66-82); GPTK `photos_search` (`api.ts` L154-169) | `data[0]` items, `data[1]` next page id (`parser.py` L83-93). Items have the same layout as `lcxiM` items (`parser.ts` uses one `libraryItemParse` for both). This is Google's own search (people / places / things / text); no client-side filtering. |
+| `photos_albums` | `Z5xsfc` | `[page_id, null, null, null, 1, null, null, 100, [2], 5]` | gpwc `payloads.GetAlbumsPage` (`payloads.py` L328-344); GPTK `getAlbums` (`api.ts` L275-290) | `data[0]` albums, `data[1]` next page id. Album: `[0]` album key, `[1][0]` cover thumbnail base URL, `[-1]["72930366"][1]` title, `…[3]` item count, `…[4]` is shared, `…[5]` auth key (`parser.ts` L108-121, `parser.py` L241-268). `photos_albums` follows `next page id` until exhausted (100 albums per POST). |
+| `photos_list(source=album)` | `snAcKc` | `[album_key, page_id, null, auth_key]` | gpwc `payloads.GetAlbumPage` (`payloads.py` L347-364); GPTK `getAlbumPage` (`api.ts` L292-308) | `data[1]` items, `data[2]` next page id, `data[3]` album meta: `[3][1]` title, `[3][21]` item count, `[3][19]` auth key (`parser.py` L425-453, `parser.ts` L197-213). Album items share the list layout (`albumItemParse`, `parser.ts` L147-161). |
+| `photos_get` | `fDcn4b` **and** `VrseUb`, batched in **one** POST | `fDcn4b`: `[media_key, 1, null, null, 1]` · `VrseUb`: `[media_key, null, null, null, null]` | gpwc `payloads.GetItemInfoExt` (`payloads.py` L123-139) and `payloads.GetItemInfo` (L103-120); GPTK `getItemInfoExt` (`api.ts` L639-655) and `getItemInfo` (L621-637) | see the field map below |
+| `photos_view` | `VrseUb` → thumbnail base URL → plain `GET` on that URL with a size suffix | `[media_key, null, null, null, null]` | gpwc `GetItemInfo`; thumbnail URL at `data[12]` (`parser.py` L218, `parser.ts` L324) | see "Thumbnails and downloads" below |
+| (no tool: recordings only) | `EzwWhf` | `[]` | gpwc `payloads.GetStorageQuota` (`payloads.py` L429-443); GPTK `getStorageQuota` (`api.ts` L451-462) | `data[6][0]` total used bytes, `data[6][1]` total available bytes, `data[6][3]` bytes used by Photos (`parser.py` L548-560, `parser.ts` L342-348) |
 
 Nothing has to be ported from GPTK: every RPC we need is already a gpwc payload class.
 What we do take from GPTK: the extension-object lookup for `VrseUb` (`parser.ts`
@@ -67,19 +62,17 @@ L295-300), the `cameraInfo` fallback path (`parser.ts` L325), the `authKey` /
 
 | tool | POSTs to `batchexecute` | other requests |
 |---|---|---|
-| `list_library`, `search`, `get_album` | 2 per page (list + `EWgK9e` filenames) | — |
-| `list_albums` | 1 per 100 albums | — |
+| `photos_list`, `photos_search`, `photos_list(source=album)` | 2 per page (list + `EWgK9e` filenames) | — |
+| `photos_albums` | 1 per 100 albums | — |
 | `photos_get` | 1 for all ids (`fDcn4b` + `VrseUb` per id) | — |
-| `get_media` | 1 (skipped on cache hit) | 1 image GET (skipped on cache hit) |
-| `download_media` | 1 | 1 file GET |
-| `get_storage_quota` | 1 | — |
+| `photos_view` | 1 (skipped on cache hit) | 1 image GET (skipped on cache hit) |
 
 Plus one GET of `photos.google.com` per session generation (and after a stale token).
 RPCs and the app page go one at a time, ≥ 350 ms apart plus jitter; images up to 4 at a
 time, starts ≥ 100 ms apart; ≤ 2 retries on 5xx and network errors only; a 429 trips the
 breaker (`blocked`).
 
-## Item shape (identical for `list_library`, `search`, `get_album`)
+## Item shape (identical for `photos_list`, `photos_search`, `photos_list(source=album)`)
 
 Raw list item = `[media_key, [thumb_url, width, height, …], taken_ts_ms, dedup_key, tz_offset_ms, upload_ts_ms, …, {extensions}]`
 (`parser.py` L40-65 `LibraryItem.from_data`, `parser.ts` L36-59).
@@ -103,7 +96,7 @@ the same 500 items whatever the agent's `limit`. The token we hand back encodes 
 offset)*; the sliced remainder is served from a small in-memory page cache, so no
 item is skipped and no extra POST is normally needed.
 
-## `get_media_info` field map
+## `photos_get` field map
 
 `fDcn4b` result (`data[0]`, `parser.ts` L237-292, `parser.py` L343-393; fixture `fDcn4b.json`):
 
@@ -130,19 +123,19 @@ item is skipped and no extra POST is normally needed.
 | `is_archived` | `[0][13]` |
 | `duration_ms` (videos) | ext `"76647426"[0]` |
 | `camera` (fallback) | `[0][1][8][4]` (`parser.ts` L325) when `fDcn4b` `[0][23]` is null |
-| `thumbnail_url` | `[12]` — the base URL used by `get_media` |
-| `download_original_url`, `download_url` | `[7]`, `[1]` — used by `download_media` |
+| `thumbnail_url` | `[12]` — the base URL used by `photos_view` |
+| `download_original_url`, `download_url` | `[7]`, `[1]` — `[1]` is used by `photos_download(format=original)` for photos |
 
 The extension dict inside `[0]` sits at index 15 for library items but at index 9 for
 items reached through an album (`parser.ts` L296-300, both fixtures). GPTK finds it by
 looking for the known keys; gpwc hard-codes 15 and misses the album case. We do it
 GPTK's way.
 
-## Thumbnails and downloads (how `get_media` gets bytes for a media key)
+## Thumbnails and downloads (how `photos_view` gets bytes for a media key)
 
 1. `VrseUb` for the key → `data[12]` is a `photos.fife.usercontent.google.com/pw/…`
    base URL (`parser.ts` L324). List/search/album items carry the same kind of URL at
-   `item[1][0]`, but `get_media` takes a bare key, so it asks `VrseUb`.
+   `item[1][0]`, but `photos_view` takes a bare key, so it asks `VrseUb`.
 2. Append a size suffix and GET it with the same cookie jar. GPTK documents the
    suffix in `parser.ts` L30-34: *"Add `=w417-h174-k-no?authuser=0` to thumbnail URL to
    set custom size, remove 'video' watermark, remove auth requirement"*, and its
@@ -154,10 +147,18 @@ GPTK's way.
    same way); the tool adds a text note that the item is a video with its duration.
 4. Cache: `$PHOTOS_STATE_DIR/cache/<id>/<px>.jpg` (+ `<px>.json`). A cache hit costs zero requests.
 
-`download_media` uses `VrseUb` `data[7]` (original) and falls back to `data[1]`
-(`parser.ts` L310-311 `downloadOriginalUrl` / `downloadUrl`). In the recorded video
-fixture only `[1]` is present, which is why the fallback exists. The file is streamed
-to `dest_dir/<filename from fDcn4b>`.
+### Original files and videos (recorded live, 2026-12-22)
+
+* **Photo:** `VrseUb` `data[1]` is a `photos.fife.usercontent.google.com/pw/…` URL that answers with the uploaded
+  file itself (HEIC and JPEG, byte count equal to `fDcn4b` `size_bytes`). `data[7]` (`lh3.google.com`) redirects to
+  the same bytes and is not used.
+* **Video:** `VrseUb` has neither. The thumbnail base URL with `=dv` redirects (302) to
+  `video-downloads.googleusercontent.com`: the uploaded file for a phone's MOV (same byte count), a full-size MP4 made
+  by Google for others. photos-mcp compares the size and says which (`original`).
+* **Video, small:** the base URL with `=m18` redirects to `rr…---sn-….googlevideo.com`: a 360p MP4 with audio, a few
+  MB a minute. `photos_video_frames` decodes stills from it.
+* Both redirect targets are signed, expire, and answer without cookies; photos-mcp sends them none and reaches these
+  hosts by such a redirect only.
 
 Two other download routes exist and are deliberately **not** used:
 
@@ -245,9 +246,7 @@ only drops its cached pages.
 ## Not available from the web API (as far as these sources go)
 
 * **Cover media key of an album.** `Z5xsfc` and `snAcKc` expose only the cover's
-  thumbnail URL (`[1][0]`), never a media key. `list_albums` returns
-  `cover_thumbnail_url` instead of `cover_media_key`.
+  thumbnail URL (`[1][0]`), never a media key. `photos_albums` returns neither.
 * **Structured EXIF** (aperture, exposure, ISO, focal length). `fDcn4b` `[0][23]` is
   the only camera field either project reads, and its layout is undocumented; it is
   passed through raw.
-* **Original bytes via the thumbnail URL** (`=d`): not used by either project; not used here.

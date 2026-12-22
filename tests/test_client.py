@@ -494,7 +494,7 @@ def test_canary_checks_list_and_thumbnail_then_caches(state, tmp_path):
     first = service.canary()
     assert first["ok"] is True and first["code"] is None and first["cached"] is False
     assert first["generation"] == 7 and first["snapshot_age_s"] == 600
-    assert transport.rpcids == [["lcxiM"]] and transport.calls[0][0][1][2] == 1  # an upstream page of 1
+    assert transport.rpcids == [["lcxiM"]] and transport.calls[0][0][1][2] == 100  # the page agents read
     assert len(transport.gets) == 1 and transport.gets[0].endswith("=w256-h256-k-no")
     calls = len(transport.calls)
     now[0] += 30 * 60
@@ -504,6 +504,56 @@ def test_canary_checks_list_and_thumbnail_then_caches(state, tmp_path):
     now[0] += 26 * 60  # 56 min after the real check: check again, bypassing the thumbnail cache
     third = service.canary()
     assert third["cached"] is False and len(transport.gets) == 2
+
+
+def test_canary_passes_when_a_page_of_one_would_be_empty_and_one_item_has_no_image(state, tmp_path):
+    """Live, December 2026: a page of 1 came back empty for up to 8 hours while the library worked."""
+    records, token = load("lcxiM")[0], "NEXT"
+    newest = records[0][1][0]
+
+    def library(payload):
+        return [[], token] if payload.data[2] < 100 else [records, token]
+
+    def image(url):
+        if url.startswith(newest):  # the newest item is still being processed, whichever address is asked
+            raise PhotosError("item_unavailable")
+        return make_image(64, 64)
+
+    info = load("VrseUb")
+    info[4]["13"] = newest  # looked up afresh, it still has the same address (index 12, in the sparse tail)
+    transport = FakeTransport(state, {**all_fixtures(), "lcxiM": library, "VrseUb": info}, image=image)
+    now = transport.snapshot.verified_at + 60
+    service = PhotosService(transport, ThumbCache(tmp_path / "cache", 0), clock=lambda: now)
+    assert service.canary()["ok"] is True
+    assert transport.gets[-1].startswith(records[1][1][0])
+
+
+def test_canary_follows_an_empty_page_that_names_a_next_one(state, tmp_path):
+    records = load("lcxiM")[0]
+
+    def library(payload):
+        return [records, None] if payload.data[0] == "NEXT" else [[], "NEXT"]
+
+    transport = FakeTransport(state, {**all_fixtures(), "lcxiM": library})
+    now = transport.snapshot.verified_at + 60
+    service = PhotosService(transport, ThumbCache(tmp_path / "cache", 0), clock=lambda: now)
+    assert service.canary()["ok"] is True
+    transport.responses["lcxiM"] = lambda payload: [[], None]  # an empty library is still reported
+    assert PhotosService(transport, ThumbCache(tmp_path / "c2", 0), clock=lambda: now).canary()["ok"] is False
+
+
+def test_canary_fails_when_no_recent_item_has_an_image_or_the_image_host_refuses(state, tmp_path):
+    for code, tried in (("item_unavailable", 4), ("media_session_required", 1)):
+
+        def image(url, code=code):
+            raise PhotosError(code)
+
+        transport = FakeTransport(state, all_fixtures(), image=image)
+        now = transport.snapshot.verified_at + 60
+        service = PhotosService(transport, ThumbCache(tmp_path / code, 0), clock=lambda now=now: now)
+        result = service.canary()
+        assert (result["ok"], result["code"]) == (False, code)
+        assert len(set(transport.gets)) == tried  # three items, one of them also under the address looked up afresh
 
 
 def test_canary_reports_errors_and_staleness_without_raising(state, tmp_path):

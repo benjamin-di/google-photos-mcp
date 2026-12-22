@@ -446,10 +446,10 @@ def main():
 # Relay's pinned implementation follows windows in a background thread and
 # retires expired links in separate threads. HTTP request counts alone cannot
 # cover the final owner/account binding. Keep its whole attempt under a lease.
-from .connect import ReservedRelay  # noqa: E402
+from signin_window.relay import Relay  # noqa: E402
 
 
-class DeploymentRelay(ReservedRelay):
+class DeploymentRelay(Relay):
     def __init__(self, *args, deployment, **kwargs):
         import threading
 
@@ -465,19 +465,14 @@ class DeploymentRelay(ReservedRelay):
                 if ticket is not None:
                     ticket.close()
 
-    def create(self, *args, ticket=None, reserved: bool = False, **kwargs):
+    def create(self, *args, ticket=None, **kwargs):
         owns_ticket = ticket is None
-        try:
-            if ticket is None:
-                ticket = self.deployment.ticket()
-        except BaseException:
-            if reserved:
-                self.release_slot()
-            raise
+        if ticket is None:
+            ticket = self.deployment.ticket()
         with self._deployment_mutex:
             before = list(self._links.values())
             try:
-                link = super().create(*args, reserved=reserved, **kwargs)
+                link = super().create(*args, **kwargs)
                 self._deployment_tickets[link.id] = ticket
                 for old in before:
                     if old.id != link.id:

@@ -44,7 +44,7 @@ logged lint .venv/bin/ruff check src tests scripts
 logged format .venv/bin/ruff format --check src tests scripts
 # The images install requirements-runtime.lock (server) and requirements-login.lock (login service); each must be
 # exactly uv.lock's set.
-logged lock-runtime uv export --frozen --no-dev --no-emit-project --no-header --quiet -o "$invocation/requirements-runtime.lock"
+logged lock-runtime uv export --frozen --no-dev --extra video --no-emit-project --no-header --quiet -o "$invocation/requirements-runtime.lock"
 logged lock-login uv export --frozen --no-dev --extra login --no-emit-project --no-header --quiet -o "$invocation/requirements-login.lock"
 for lock in requirements-runtime.lock requirements-login.lock; do
     if ! logged "$lock" diff -u "$lock" "$invocation/$lock"; then

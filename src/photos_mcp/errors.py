@@ -64,6 +64,15 @@ NEXT_STEP: dict[str, str] = {
         "Google refused the change and nothing was changed (for example an album this account cannot edit). Tell "
         "the person; do not retry."
     ),
+    "shared_album": (
+        "Other people are in this album and would see the photos, so nothing was added to it. Show the person the "
+        "photos and name the album; only once they agree, call photos_album_add_shared with its id and title. For an "
+        "upload: add it to the library first (no album_id), then the same."
+    ),
+    "host_not_allowed": (
+        "This server fetches files only from the hosts its operator listed, and this link leads elsewhere. Nothing "
+        "was added. Give the file as data, or give the person a page to add it themselves (photos_upload_link)."
+    ),
     "upload_limited": (
         "Too many upload links were made for this account in the last hour. Give the person the newest link, or try "
         "again later."
@@ -100,20 +109,28 @@ RETRYABLE = frozenset({"busy", "upstream_error", "stale_token", "internal_error"
 class PhotosError(Exception):
     """A classified failure. ``log_detail`` is for logs only and must not carry secrets."""
 
-    def __init__(self, code: str, detail: str | None = None, *, log_detail: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        detail: str | None = None,
+        *,
+        log_detail: str | None = None,
+        album: dict[str, Any] | None = None,
+    ) -> None:
         if code not in NEXT_STEP:
             raise ValueError(f"unknown error code {code}")
         super().__init__(code)
         self.code = code
         self.detail = detail  # only for invalid_argument: our own validation text
         self.log_detail = log_detail
+        self.album = album  # shared_album only: {id, title, count}, the title being other people's text
         self.mutation: dict[str, Any] | None = None
 
     def at_mutation(self, phase: str) -> PhotosError:
         """Clone with evidence from the tracked operation, never from the error code alone."""
         if phase not in {"before_write", "write_attempted", "read_back"}:
             raise ValueError("Invalid mutation phase")
-        error = PhotosError(self.code, self.detail, log_detail=self.log_detail)
+        error = PhotosError(self.code, self.detail, log_detail=self.log_detail, album=self.album)
         error.mutation = {"phase": phase, "definitely_unsent": phase == "before_write"}
         return error
 
@@ -122,6 +139,8 @@ class PhotosError(Exception):
         if self.code == "invalid_argument" and self.detail:
             next_step = f"{self.detail}. {next_step}"
         result = {"code": self.code, "next_step": next_step, "retryable": self.code in RETRYABLE}
+        if self.album is not None:
+            result["album"] = dict(self.album)
         if self.mutation is not None:
             result["mutation"] = dict(self.mutation)
             if not self.mutation["definitely_unsent"]:

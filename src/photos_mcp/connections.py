@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from signin_window.connections import badge, disconnect_confirmation, timestamp
 from signin_window.connections import page as connection_page
 from signin_window.page import PageText
-from signin_window.relay import AttemptContext, Link
+from signin_window.relay import AttemptContext, Link, LinkLimited
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
@@ -93,12 +93,10 @@ class Connections:
         for link in self.flow.relay.links(account_id):
             if link.key == account_id:
                 seen[link.id] = link
-        with self.flow.relay._lock:
-            for link in self.flow.relay._retired.values():
-                if link.key == account_id:
-                    seen[link.id] = link
-            active_relay_ids = {link_id for link_id, link in self.flow.relay._links.items() if link.key == account_id}
-            live_ids = set(self.flow.relay._links) | set(self.flow.relay._retired)
+        snapshot = self.flow.relay.snapshot(account_id)
+        seen.update((link.id, link) for link in snapshot.retired)
+        active_relay_ids = {link.id for link in snapshot.active}
+        live_ids = {link.id for link in snapshot.links}
         already_completed: set[str] = set()
         for link_id, link in list(seen.items()):
             if link.lock.acquire(blocking=False):
@@ -507,20 +505,14 @@ class Connections:
         replace_id = getattr(request.state, "replace_id", None)
         signed_in = self.status(person)["state"] == "connected"
         deployment_ticket = None
-        slot_reserved = False
+        reservation = None
         created_link = None
         committed = False
         draining_entered = False
         try:
             if replace_id is not None:
-                with self.flow.relay._lock:
-                    pre_target = self.flow.relay._links.get(replace_id)
-                if (
-                    pre_target is None
-                    or pre_target.key != account.id
-                    or pre_target.closed
-                    or pre_target.state not in ("ready", "starting", "waiting")
-                ):
+                pre_target = next((x for x in self.flow.relay.links(account.id) if x.id == replace_id), None)
+                if pre_target is None or pre_target.closed or pre_target.state not in ("ready", "starting", "waiting"):
                     return self.notice(
                         "This sign-in attempt is no longer active. Return to Connections to check its status.",
                         409,
@@ -532,9 +524,10 @@ class Connections:
                     deployment_ticket = deployment.ticket()
                 except Exception:
                     return self.notice("This service is updating. Try again in a moment.", 503, request=request)
-            if not self.flow.relay.reserve_slot(account.id):
+            try:  # before anything is closed: a refusal must never cost the person their open window
+                reservation = self.flow.relay.reserve(account.id)
+            except LinkLimited:
                 return self.notice("A new sign-in could not be opened. Try again later.", 429, request=request)
-            slot_reserved = True
             self._draining_accounts.add(account.id)
             draining_entered = True
             previous, already_completed, active_relay_ids = await asyncio.to_thread(self._snapshot_links, account.id)
@@ -579,9 +572,10 @@ class Connections:
                     409,
                     request=request,
                 )
-            slot_reserved = False
             try:
-                created = self.flow.create(account, signed_in=signed_in, reserved=True, ticket=deployment_ticket)
+                created = self.flow.create(
+                    account, signed_in=signed_in, reservation=reservation, ticket=deployment_ticket
+                )
             except PhotosError as error:
                 return self.notice(
                     "A new sign-in could not be opened. Try again later.",
@@ -599,8 +593,8 @@ class Connections:
                 created_link.context = AttemptContext(owner=account.id, target=self.revision(account))
             committed = True
         finally:
-            if slot_reserved:
-                self.flow.relay.release_slot()
+            if reservation is not None:
+                reservation.release()
             if deployment_ticket is not None:
                 deployment_ticket.close()
             if created_link is not None and not committed:

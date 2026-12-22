@@ -205,6 +205,36 @@ def test_network_libraries_are_confined_to_the_transport_and_the_guarded_fetch()
             assert path.name in ("transport.py", "fetch.py"), path
 
 
+def test_signed_media_hosts_are_reached_only_by_a_redirect_of_the_image_host_and_without_cookies():
+    text = SOURCE[SRC / "transport.py"]
+    assert text.count("SIGNED_MEDIA_HOSTS.match(") == 1 and text.count("_signed_media_url(") == 2  # def and redirect
+    for good in ("video-downloads.googleusercontent.com", "rr2---sn-abc55-5p.googlevideo.com"):
+        assert transport._signed_media_url(f"https://{good}/x") and not transport.host_allowed(f"https://{good}/x")
+    for bad in (
+        "http://video-downloads.googleusercontent.com/x",
+        "https://video-downloads.googleusercontent.com:8443/x",
+        "https://user@video-downloads.googleusercontent.com/x",
+        "https://video-downloads.googleusercontent.com.evil.example/x",
+        "https://evil.example/rr2---sn-abc.googlevideo.com",
+        "https://googlevideo.com/x",
+    ):
+        assert not transport._signed_media_url(bad), bad
+
+
+def test_the_video_decoder_runs_apart_from_the_session():
+    frames = SOURCE[SRC / "frames.py"]
+    assert "env={}" in frames and "pass_fds=(fd,)" in frames and "photos_mcp.frames_worker" in frames
+    for path in FILES:  # nothing in the server's own process decodes video
+        modules = {a.name for n in ast.walk(ast.parse(SOURCE[path])) if isinstance(n, ast.Import) for a in n.names}
+        if "av" in modules or "import av" in SOURCE[path]:
+            assert path.name == "frames_worker.py", path
+        if "subprocess" in modules:
+            assert path.name in ("frames.py", "session_export.py"), path
+    worker = SOURCE[SRC / "frames_worker.py"]
+    assert worker.index("lockdown.enter()") < worker.index("av.open(")
+    assert worker.index("RLIMIT_FSIZE") < worker.index("av.open(")
+
+
 def test_the_fetch_pins_every_request_to_a_checked_public_address():
     text = SOURCE[SRC / "fetch.py"]
     # One request per hop, each on a fresh session pinned to the address public_address() approved, https only,

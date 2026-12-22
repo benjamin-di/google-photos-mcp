@@ -147,7 +147,8 @@ def test_setup_preserves_sinks_filters_levels_rich_quiet_and_last_resort():
         orphan.propagate = False
         orphan.warning('fallback')
         assert json.loads(fallback.getvalue())['instance'] == log_context()['instance']
-        for name in ('uvicorn.access', 'mcp.server.lowlevel.server', 'httpx', 'httpx2', 'httpcore', 'httpcore2'):
+        for name in ('uvicorn.access', 'mcp.server.lowlevel.server', 'mcp.server.streamable_http',
+                     'httpx', 'httpx2', 'httpcore', 'httpcore2'):
             assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING
     """
     result = subprocess.run([sys.executable, "-c", textwrap.dedent(script)], capture_output=True, text=True)

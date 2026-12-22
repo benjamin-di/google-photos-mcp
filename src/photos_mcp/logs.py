@@ -371,7 +371,11 @@ def setup(service: str = "photos", *, default_level: str = "INFO") -> None:
     if fallback:
         logging.lastResort = fallback[0]
     # Framework request and body diagnostics retain their warning floor.
-    for noisy in ("uvicorn.access", "mcp.server.lowlevel.server", "httpx", "httpx2", "httpcore", "httpcore2"):
+    # Stateless HTTP makes and ends an MCP session per request: mcp.server.streamable_http says so each time.
+    for noisy in (
+        "uvicorn.access", "mcp.server.lowlevel.server", "mcp.server.streamable_http", "httpx", "httpx2", "httpcore",
+        "httpcore2",
+    ):  # fmt: skip
         logger = logging.getLogger(noisy)
         logger.setLevel(max(logging.WARNING, logger.level))
 

@@ -1,45 +1,96 @@
-"""Short-lived, single-download JPEG copies for clients that import files by URL.
+"""Short-lived, single-download links: JPEG copies, and items' own files, for clients that import by URL.
 
-The token is the credential; no session, cookies or Google CDN URL leaves this server.
-Copies live in bounded memory and a restart revokes them. HEAD does not consume a link.
+The token is the credential; no session, cookies or Google CDN URL leaves this server, and a restart revokes every
+link. HEAD does not consume a link.
+
+* A JPEG copy is made when the link is, and lives in bounded memory. One GET consumes it.
+* An item's own file (``format=original``) is fetched when the link is opened: from Google into an anonymous file on
+  disk (``Spool``), from which the client reads at its own pace while the rest arrives, so neither the size of a video
+  nor a slow client costs memory. A complete download consumes the link; a broken one may be tried again
+  (``ORIGINAL_TRIES``) until it expires.
 """
 
 from __future__ import annotations
 
 import contextlib
+import logging
+import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
+import anyio
+import anyio.lowlevel
+import anyio.to_thread
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from .client import PhotosService, check_ids
+from .client import MediaSource, PhotosService, check_ids
 from .errors import PhotosError, invalid
+from .transport import MEDIA_CONCURRENCY, HttpResponse, Stopped
 from .uploads import _identity
+
+log = logging.getLogger(__name__)
 
 TTL = 600
 MAX_LINKS = 128
 MAX_BYTES = 64 * 1024**2
+ORIGINAL_TRIES = 3
+DELIVERY_DEADLINE = 1800.0  # one download, from its GET to its last byte
+# Originals being delivered at once: each holds a file of up to client.MEDIA_MAX_BYTES until its client has it. One
+# account cannot take every place, nor every link.
+MAX_RUNNING, ACCOUNT_RUNNING = 4, 2
+ACCOUNT_LINKS = 40
+STALL = 60.0  # a client that takes nothing for this long is gone
+RECHECK = 1.0  # a running download looks this often whether the account is still connected
+PIECE = 256 * 1024
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
+# An original is whatever somebody once uploaded: a browser must save it, never run it on this origin.
+FILE_HEADERS = {**HEADERS, "Content-Security-Policy": "default-src 'none'; sandbox"}
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, UTC).isoformat(timespec="seconds")
+
+
+def safe_mime(value: str | None) -> str:
+    good = re.fullmatch(r"(image|video)/[a-z0-9.+-]{1,60}", value or "") and "svg" not in (value or "")
+    return value if good and value else "application/octet-stream"
+
+
+def safe_name(filename: str | None, fallback: str) -> str:
+    name = re.sub(r"[^\w .()+-]", "_", (filename or "").strip())[-150:].strip(" .")
+    return name or fallback
+
+
+def disposition(name: str) -> str:
+    plain = name.encode("ascii", "replace").decode().replace("?", "_")
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
 @dataclass(frozen=True)
 class Copy:
     account: str | None
     identity: tuple[int, str | None] | None
-    jpeg: bytes
+    jpeg: bytes  # empty for an item's own file, which is fetched when the link is opened
     filename: str
     expires: float
     revision: tuple[str, int] | None = None
+    original: MediaSource | None = None  # where that file is; its address outlives the link
+    size: int = 0
+    mime: str = "image/jpeg"
 
 
 class AdmittedResponse(Response):
@@ -59,6 +110,195 @@ class AdmittedResponse(Response):
         await Response(status_code=404, headers=HEADERS)(scope, receive, send)
 
 
+class Spool:
+    """A file being received, readable while it grows. One writer (Google's side, in a worker thread), one reader."""
+
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._file = tempfile.TemporaryFile(dir=directory)  # noqa: SIM115  (closed by close())
+        self._changed = threading.Condition()
+        self.head: HttpResponse | None = None
+        self.size = 0
+        self.done = False
+        self.error: PhotosError | None = None
+        self._stopped = False
+
+    def on_head(self, head: HttpResponse) -> None:
+        with self._changed:
+            if self._stopped:
+                raise Stopped
+            self.head = head
+            self._changed.notify_all()
+
+    def write(self, chunk: bytes) -> None:
+        if self._stopped:
+            raise Stopped
+        view = memoryview(chunk)
+        while view:
+            written = os.pwrite(self._file.fileno(), view, self.size)
+            view = view[written:]
+            with self._changed:
+                self.size += written
+                self._changed.notify_all()
+
+    def finish(self, error: PhotosError | None = None) -> None:
+        with self._changed:
+            self.done, self.error = True, error
+            self._changed.notify_all()
+
+    def stop(self) -> None:
+        """The reader is gone: the writer ends at its next piece."""
+        with self._changed:
+            self._stopped = True
+            self._changed.notify_all()
+
+    def stopped(self) -> bool:
+        return self._stopped
+
+    def ready(self) -> bool:
+        """Whether there is an answer to start (waits up to ``RECHECK``)."""
+        with self._changed:
+            return self._changed.wait_for(lambda: self.head is not None or self.done or self._stopped, RECHECK)
+
+    def read(self, offset: int) -> bytes:
+        """The next piece (waits up to ``RECHECK``); empty when there is none yet, or after the end."""
+        with self._changed:
+            self._changed.wait_for(lambda: self.size > offset or self.done or self._stopped, RECHECK)
+            size = self.size
+        return os.pread(self._file.fileno(), min(PIECE, size - offset), offset) if size > offset else b""
+
+    def close(self) -> None:
+        self._file.close()
+
+
+_threads: anyio.CapacityLimiter | None = None
+
+
+async def _in_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    """In worker threads of the downloads' own: they wait a lot, and must not take the ones the tools run in. Each
+    delivery needs three at most (the fetch, the reading, the look at the account)."""
+    global _threads
+    if _threads is None:
+        _threads = anyio.CapacityLimiter(3 * MAX_RUNNING)
+    return await anyio.to_thread.run_sync(fn, *args, limiter=_threads)
+
+
+class OriginalResponse:
+    """Send one item's own file as it arrives from Google (an ASGI response)."""
+
+    def __init__(self, *, copy: Copy, directory: Path, fetch, guard, valid, finished, begin=lambda: True) -> None:
+        self.copy, self.directory = copy, directory
+        self.fetch, self.guard, self.valid, self.finished = fetch, guard, valid, finished
+        self.begin = begin
+        self.answered = False
+
+    async def __call__(self, scope, receive, send) -> None:
+        if not self.begin():
+            await Response(status_code=503, headers={**HEADERS, "Retry-After": "30"})(scope, receive, send)
+            return
+        complete = False
+        try:
+            with self.guard():
+                if self.valid():
+                    complete = await self._deliver(scope, receive, send)
+        except PhotosError:
+            pass  # the account was disconnected
+        finally:
+            self.finished(complete)
+        if not self.answered:
+            await Response(status_code=404, headers=HEADERS)(scope, receive, send)
+
+    async def _deliver(self, scope, receive, send) -> bool:
+        spool = Spool(self.directory)
+        left = complete = False
+
+        def run() -> None:
+            try:
+                self.fetch(spool)
+                spool.finish()
+            except PhotosError as exc:
+                log.info("download: an original was not fetched (%s; %s)", exc.code, exc.log_detail or "-")
+                spool.finish(exc)
+            except Exception as exc:  # never echo exception text
+                log.error("download: an original crashed (%s)", type(exc).__name__)
+                spool.finish(PhotosError("internal_error"))
+
+        def end(serving: anyio.CancelScope) -> None:
+            nonlocal left
+            left = True  # the server drops what is sent to a closed connection without a word: remember it here
+            spool.stop()
+            serving.cancel()
+
+        async def gone(serving: anyio.CancelScope) -> None:
+            while (await receive())["type"] != "http.disconnect":
+                pass
+            end(serving)
+
+        async def revoked(serving: anyio.CancelScope) -> None:
+            # Beside the sending, which may itself be waiting for a client that reads nothing.
+            while await _in_thread(self.valid):
+                await anyio.sleep(RECHECK)
+            end(serving)
+
+        try:
+            async with anyio.create_task_group() as fetching:
+                fetching.start_soon(_in_thread, run)
+                try:
+                    with anyio.move_on_after(DELIVERY_DEADLINE):
+                        async with anyio.create_task_group() as serving:
+                            serving.start_soon(gone, serving.cancel_scope)
+                            serving.start_soon(revoked, serving.cancel_scope)
+                            with contextlib.suppress(TimeoutError):  # STALL
+                                complete = await self._send(spool, lambda: left, scope, receive, send)
+                            serving.cancel_scope.cancel()
+                finally:
+                    spool.stop()  # the fetching thread ends at its next piece, and only then does the group
+        finally:
+            spool.close()
+        return complete
+
+    async def _send(self, spool: Spool, left: Callable[[], bool], scope, receive, send) -> bool:
+        """Whether the whole file was handed to a client that was still there."""
+        while not await _in_thread(spool.ready):
+            pass
+        await anyio.lowlevel.checkpoint()  # a cancellation that came while a thread worked is delivered here
+        if spool.head is None:
+            busy = spool.error is not None and spool.error.code in ("busy", "blocked", "upstream_error")
+            headers = {**HEADERS, "Retry-After": "30"} if busy else HEADERS
+            self.answered = True
+            await Response(status_code=503 if busy else 404, headers=headers)(scope, receive, send)
+            return False
+        length = int(spool.head.headers["content-length"])
+        if length != self.copy.size:
+            return False  # not the file the link promised (Google finished processing a video since, say)
+        if not await _in_thread(self.valid) or left():
+            return False
+        headers = {
+            **FILE_HEADERS,
+            "Content-Type": safe_mime(spool.head.content_type),
+            "Content-Disposition": disposition(self.copy.filename),
+            "Content-Length": str(length),
+        }
+        raw = [(name.lower().encode(), value.encode("latin-1")) for name, value in headers.items()]
+        self.answered = True
+        await send({"type": "http.response.start", "status": 200, "headers": raw})
+        offset = 0
+        while True:
+            piece = await _in_thread(spool.read, offset)
+            await anyio.lowlevel.checkpoint()
+            if left():
+                return False
+            if not piece and spool.done and spool.size <= offset < length:
+                return False  # Google's side broke: the unfinished answer closes the connection
+            offset += len(piece)
+            if piece or offset == length:
+                # The declared length is the whole file: nobody waits for the fetching thread to wind up.
+                with anyio.fail_after(STALL):
+                    await send({"type": "http.response.body", "body": piece, "more_body": offset < length})
+            if offset == length:
+                return not left()
+
+
 class DownloadLinks:
     def __init__(
         self,
@@ -68,46 +308,41 @@ class DownloadLinks:
         clock=time.time,
         revision_for=None,
         guard_for=None,
+        directory: Path | None = None,
     ):
         self.public_url = public_url.rstrip("/")
         self.service_for = service_for
         self.clock = clock
         self.revision_for = revision_for or (lambda account: None)
         self.guard_for = guard_for or (lambda account: contextlib.nullcontext())
+        self.directory = directory
         self.links: dict[str, Copy] = {}
+        self.tries: dict[str, int] = {}  # downloads begun of an item's own file, per link
+        self.running: set[str] = set()
         self.lock = threading.Lock()
 
-    def create(self, svc: PhotosService, ids: list[str], max_px: int) -> dict[str, Any]:
+    def create(self, svc: PhotosService, ids: list[str], max_px: int, format: str = "jpeg") -> dict[str, Any]:
         keys = check_ids(ids, 10)
         if isinstance(max_px, bool) or not isinstance(max_px, int) or not 256 <= max_px <= 4096:
             raise invalid("max_px must be between 256 and 4096")
+        if format not in ("jpeg", "original"):
+            raise invalid("format must be jpeg or original")
+        if format == "original":
+            return self._originals(svc, keys)
         items = []
-        for key in keys:
+        for key, result in zip(keys, svc.jpeg_copies(keys, max_px), strict=True):
             try:
-                # Resolve against the caller's current library, including for a cached image.
-                meta = svc._resolve(key)
-                if meta.is_video:
-                    raise invalid("photos_download exports photos only; a video poster is not a video download")
-                jpeg, info, _ = svc._thumbnail(key, max_px)
-                now = self.clock()
-                filename = f"photo-{len(items) + 1}.jpg"
-                account = svc.account.id if svc.account else None
-                copy = Copy(account, _identity(svc), jpeg, filename, now + TTL, self.revision_for(account))
-                token = secrets.token_urlsafe(32)
-                with self.lock:
-                    self.links = {t: c for t, c in self.links.items() if c.expires > now}
-                    if (
-                        len(self.links) >= MAX_LINKS
-                        or sum(len(c.jpeg) for c in self.links.values()) + len(jpeg) > MAX_BYTES
-                    ):
-                        raise PhotosError("busy", log_detail="download copies full")
-                    self.links[token] = copy
+                if isinstance(result, PhotosError):
+                    raise result
+                jpeg, info, _ = result
+                filename = f"photo-{sum('error' not in item for item in items) + 1}.jpg"
+                url, copy = self._link(svc, jpeg=jpeg, filename=filename, size=len(jpeg))
                 items.append(
                     {
                         "id": key,
-                        "url": f"{self.public_url}/downloads/{token}",
+                        "url": url,
                         "filename": filename,
-                        "expires_at": datetime.fromtimestamp(copy.expires, UTC).isoformat(timespec="seconds"),
+                        "expires_at": _iso(copy.expires),
                         "mime_type": "image/jpeg",
                         "size_bytes": len(jpeg),
                         "width": info["w"],
@@ -129,14 +364,77 @@ class DownloadLinks:
             ),
         }
 
+    def _originals(self, svc: PhotosService, keys: list[str]) -> dict[str, Any]:
+        def head(source: MediaSource | PhotosError) -> tuple[str, int] | PhotosError:
+            try:
+                return source if isinstance(source, PhotosError) else svc.media_head(source)
+            except PhotosError as exc:
+                return exc
+
+        sources = svc.media_sources(keys)
+        with ThreadPoolExecutor(max_workers=MEDIA_CONCURRENCY, thread_name_prefix="media") as pool:
+            heads = list(pool.map(head, sources))  # what a download would get now
+        items: list[dict[str, Any]] = []
+        for number, (key, source, answer) in enumerate(zip(keys, sources, heads, strict=True), start=1):
+            try:
+                if isinstance(answer, PhotosError) or isinstance(source, PhotosError):
+                    raise answer if isinstance(answer, PhotosError) else source
+                mime, size = answer
+                same = size == source.size_bytes if source.size_bytes is not None else None
+                name = safe_name(source.filename, f"{'video' if source.is_video else 'photo'}-{number}")
+                if source.is_video and same is not True and mime == "video/mp4":
+                    name = re.sub(r"\.[^.]{1,5}$", "", name) + ".mp4"
+                url, copy = self._link(svc, jpeg=b"", filename=name, size=size, mime=safe_mime(mime), original=source)
+                items.append(
+                    {
+                        "id": key,
+                        "url": url,
+                        "filename": name,
+                        "expires_at": _iso(copy.expires),
+                        "mime_type": copy.mime,
+                        "size_bytes": size,
+                        "original": same,
+                    }
+                )
+            except PhotosError as exc:
+                if exc.code in ("blocked", "session_expired", "account_mismatch", "budget_exhausted") and not items:
+                    raise
+                items.append({"id": key, "error": exc.payload()})
+        return {
+            "items": items,
+            "next_step": (
+                "Each url downloads the file once, within 10 minutes: give it to the person, or straight to a tool "
+                "that imports files by URL. The files keep their own metadata, usually with the place they were taken: "
+                "for other people prefer format=jpeg, or ask first. original: false is Google's full-size MP4 of a "
+                "video, not the uploaded file."
+            ),
+        }
+
+    def _link(self, svc: PhotosService, **fields: Any) -> tuple[str, Copy]:
+        now = self.clock()
+        account = svc.account.id if svc.account else None
+        copy = Copy(account, _identity(svc), expires=now + TTL, revision=self.revision_for(account), **fields)
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            self.links = {t: c for t, c in self.links.items() if c.expires > now or t in self.running}
+            self.tries = {t: n for t, n in self.tries.items() if t in self.links}
+            held = sum(len(c.jpeg) for c in self.links.values())
+            mine = sum(c.account == account for c in self.links.values())
+            if len(self.links) >= MAX_LINKS or mine >= ACCOUNT_LINKS or held + len(copy.jpeg) > MAX_BYTES:
+                raise PhotosError("busy", log_detail="download copies full")
+            self.links[token] = copy
+        return f"{self.public_url}/downloads/{token}", copy
+
     async def download(self, request: Request) -> Response:
         token = request.path_params["token"]
         if request.url.query or not TOKEN.fullmatch(token):
             return Response(status_code=404, headers=HEADERS)
         with self.lock:
             copy = self.links.get(token)
-            if copy and (request.method == "GET" or copy.expires <= self.clock()):
-                self.links.pop(token, None)
+            if copy is not None:
+                expired = copy.expires <= self.clock() and token not in self.running
+                if expired or (request.method == "GET" and not copy.original):
+                    self.links.pop(token, None)
         if copy is None or copy.expires <= self.clock():
             return Response(status_code=404, headers=HEADERS)
         try:
@@ -145,6 +443,8 @@ class DownloadLinks:
                 return Response(status_code=404, headers=HEADERS)
         except PhotosError:
             return Response(status_code=404, headers=HEADERS)
+        if copy.original and request.method == "GET":
+            return self._original(token, copy, svc)
         return AdmittedResponse(
             b"" if request.method == "HEAD" else copy.jpeg,
             guard=lambda: self.guard_for(copy.account),
@@ -152,13 +452,61 @@ class DownloadLinks:
                 _identity(self.service_for(copy.account)) == copy.identity
                 and self.revision_for(copy.account) == copy.revision
             ),
-            media_type="image/jpeg",
+            media_type=copy.mime,
             headers={
-                **HEADERS,
-                "Content-Disposition": f'attachment; filename="{copy.filename}"',
-                "Content-Length": str(len(copy.jpeg)),
+                **(FILE_HEADERS if copy.original else HEADERS),
+                "Content-Disposition": disposition(copy.filename),
+                "Content-Length": str(copy.size),
             },
         )
+
+    def _original(self, token: str, copy: Copy, svc: PhotosService) -> OriginalResponse:
+        def begin() -> bool:
+            with self.lock:
+                running = [self.links[t].account for t in self.running if t in self.links]
+                if (
+                    token not in self.links
+                    or token in self.running
+                    or len(running) >= MAX_RUNNING
+                    or running.count(copy.account) >= ACCOUNT_RUNNING
+                ):
+                    return False
+                self.tries[token] = self.tries.get(token, 0) + 1
+                self.running.add(token)
+                return True
+
+        def fetch(spool: Spool) -> None:
+            assert copy.original is not None
+
+            def stopped() -> bool:
+                # Asked before every request to Google: the look beside the sending is up to RECHECK late.
+                return spool.stopped() or not self._current(copy)
+
+            svc.stream_media(copy.original, spool.on_head, spool.write, stopped)
+
+        def finished(complete: bool) -> None:
+            with self.lock:
+                self.running.discard(token)
+                if complete or self.tries.get(token, 0) >= ORIGINAL_TRIES:
+                    self.links.pop(token, None)
+
+        assert self.directory is not None
+        return OriginalResponse(
+            copy=copy,
+            directory=self.directory,
+            fetch=fetch,
+            guard=lambda: self.guard_for(copy.account),
+            valid=lambda: self._current(copy),
+            finished=finished,
+            begin=begin,
+        )
+
+    def _current(self, copy: Copy) -> bool:
+        try:
+            same = _identity(self.service_for(copy.account)) == copy.identity
+        except PhotosError:
+            return False
+        return same and self.revision_for(copy.account) == copy.revision
 
     def app(self) -> Starlette:
         return Starlette(routes=[Route("/{token}", self.download, methods=["GET", "HEAD"])])

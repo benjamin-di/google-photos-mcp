@@ -11,7 +11,11 @@ Third-party code and data in photos-mcp, with their licences.
    (tests/fixtures/README.md); the field paths in src/photos_mcp/rpc.py and docs/PAYLOADS.md
    follow its parser.
 
-Both are under the following licence:
+3. PyAV and FFmpeg (the `video` extra; installed in the server image, not part of this source)
+   https://github.com/PyAV-Org/PyAV, BSD 3-Clause; its wheels carry FFmpeg libraries under their own licences
+   (FFmpeg as built there: LGPL 3 or later).
+
+The first two are under the following licence:
 
 MIT License
 

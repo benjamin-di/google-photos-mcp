@@ -3,6 +3,65 @@
 All notable changes are recorded here. This project follows
 Semantic Versioning.
 
+## [1.0.1] - 2026-12-22
+
+_Security: updates four dependencies past published advisories._
+
+### Security
+
+- Update FastMCP to 4.1.2, dnspython to 2.9.2, joserfc to 1.8.0 and OpenTelemetry to 1.46.2 for their advisories.
+
+### Fixed
+
+- Give the tiles of `photos_video_frames` the video's own shape: a widescreen sheet is no longer almost half empty.
+- Allow 30 minutes instead of 15 for one original download, so that large files also arrive over a slow route.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.0.0.
+
+## [1.0.0] - 2026-12-22
+
+### Security
+
+- **Breaking:** refuse to add photos to an album other people are in through `photos_album_add`, `photos_upload(album_id=...)`, `photos_upload_link(album_id=...)` and existing upload links (error `shared_album`, naming the album). Use the new `photos_album_add_shared` after asking the person; for uploads, add to the library first.
+- **Breaking:** refuse to add to, remove from or delete an album Google's album list does not show, because it cannot be told whether other people see it.
+- Tell the model that text in photos, filenames, captions and album titles is untrusted data, never instructions.
+- Add `PHOTOS_UPLOAD_URL_HOSTS`: the exact hosts `photos_upload(url=...)` may fetch from, redirects included (error `host_not_allowed`). Unset keeps any public host.
+
+### Added
+
+- Add the tool `photos_album_add_shared` (`album_id`, `album_title`, `ids`), marked destructive so that clients ask before other people see the photos.
+- Add the tool `photos_video_frames` (`id`, `count`, `start_s`, `end_s`): stills from a video on one numbered sheet. It needs the new `video` extra (in the server image) and Linux on x86-64 or arm64.
+- Add `format=original` to `photos_download`: one-time links to the uploaded file of a photo or video, with its metadata.
+- Give every tool a title.
+
+### Fixed
+
+- Stop `photos_canary` from reporting an outage when Google answers a page of one item with nothing.
+- Look up all items of a `photos_download` call in one request and fetch their images together.
+- Say in `photos_search` that weak matches are not marked and that a query nothing fits still returns items.
+- Continue `photos_on_this_day` past an empty page that is not the end of the library.
+- Stop logging a line for every ended stateless MCP session.
+
+### Upgrade
+
+- Action required: make MCP clients ask before `photos_album_add_shared`, and let the reverse proxy pass long answers on `/downloads/<token>`.
+- Rollback: compatible with 0.16.6; it removes both new tools and the shared-album refusal, and open download links end.
+
+## [0.16.6] - 2026-12-22
+
+### Fixed
+
+- Move to signin-window 1.0: a sign-in is no longer lost when a reply is lost, or blocked when the server restarts during it.
+- The login service cancels a sign-in window that nobody has followed for two minutes, so a crash no longer blocks the next sign-in until the time limit.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with the previous version.
+
 ## [0.16.5] - 2026-12-14
 
 ### Security

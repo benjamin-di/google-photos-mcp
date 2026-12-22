@@ -19,7 +19,7 @@ import logging
 import re
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from curl_cffi import CurlOpt
@@ -91,13 +91,13 @@ def check_link(url: str) -> tuple[str, str]:
     except ValueError:
         port = -1
     host = (parts.hostname or "").rstrip(".")
-    if parts.scheme != "https" or port not in (None, 443) or parts.username or parts.password or not host:
+    if parts.scheme != "https" or port not in (None, 443) or "@" in parts.netloc or not host:
         raise invalid("the link must be an https address (port 443, no user name)")
     try:
         host = host.encode("idna").decode("ascii").lower()
     except UnicodeError:
         raise invalid("the link's host name is not valid") from None
-    if not re.fullmatch(r"[a-z0-9.-]{1,253}|[0-9a-f:.]{2,45}", host):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}|[0-9a-f:.]{2,45}", host):
         raise invalid("the link's host name is not valid")
     netloc = f"[{host}]" if ":" in host else host
     return host, urlunsplit(("https", netloc, parts.path or "/", parts.query, ""))
@@ -107,15 +107,19 @@ def fetch(
     url: str,
     sink: Callable[[bytes], None],
     *,
+    hosts: Container[str] | None = None,
     resolver: Resolver = resolve,
     session_factory: Callable[..., curl_requests.Session] = curl_requests.Session,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> str | None:
-    """Stream the file at ``url`` into ``sink``; return the file name the answer or the link gives, if any."""
+    """Stream the file at ``url`` into ``sink``; return the file name the answer or the link gives, if any.
+    With ``hosts``, every hop must be to one of them: a link carries whatever a model was talked into putting there."""
     deadline = monotonic() + FETCH_DEADLINE
     current = url.strip()
     for _ in range(MAX_REDIRECTS + 1):
         host, current = check_link(current)
+        if hosts is not None and host not in hosts:
+            raise PhotosError("host_not_allowed", log_detail="link host not on the operator's list")
         address = public_address(host, resolver)
         left = deadline - monotonic()
         if left <= 0:

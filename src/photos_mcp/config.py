@@ -33,6 +33,7 @@ class Settings:
     daily_thumb_budget: int = 2000
     daily_write_budget: int = 500  # changes (album changes, uploads) per account and day (each account's own)
     upload_max_bytes: int = 2 * 1024**3  # one uploaded file
+    upload_url_hosts: frozenset[str] | None = None  # hosts photos_upload(url=...) may fetch from; None: any public one
     cache_max_bytes: int = 2 * 1024**3
     budget_tz: tzinfo = field(default=UTC)
     # Accounts (README "Accounts"): the default one is the snapshot in session_dir; further ones live in
@@ -74,6 +75,7 @@ class Settings:
             daily_thumb_budget=_int(env, "PHOTOS_DAILY_THUMB_BUDGET", 2000, 0, 100_000),
             daily_write_budget=_int(env, "PHOTOS_DAILY_WRITE_BUDGET", 500, 0, 100_000),
             upload_max_bytes=_int(env, "PHOTOS_UPLOAD_MAX_BYTES", 2 * 1024**3, 1024**2, 10 * 1024**3),
+            upload_url_hosts=_hosts(env, "PHOTOS_UPLOAD_URL_HOSTS"),
             cache_max_bytes=_int(env, "PHOTOS_CACHE_MAX_BYTES", 2 * 1024**3, 0, 1024**4),
             budget_tz=_zone(env, "PHOTOS_BUDGET_TZ"),
             default_account=_account(env),
@@ -132,6 +134,20 @@ def _public_url(env: Mapping[str, str]) -> str | None:
     ):
         raise StartupConfigError("PHOTOS_PUBLIC_URL must look like https://example.com/photos (no query or fragment)")
     return raw
+
+
+def _hosts(env: Mapping[str, str], name: str) -> frozenset[str] | None:
+    """Exact host names, comma-separated. Unset or empty, as for every setting here, is None (no list); ``none`` is a
+    list without hosts; anything else unusable refuses startup."""
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return None
+    if raw.strip().lower() == "none":
+        return frozenset()
+    hosts = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    if not hosts or not all(re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", host) for host in hosts):
+        raise StartupConfigError(f"{name} must be host names such as media.example.com, separated by commas")
+    return frozenset(hosts)
 
 
 def _int(env: Mapping[str, str], name: str, default: int, minimum: int, maximum: int) -> int:

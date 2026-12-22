@@ -61,6 +61,11 @@ RPC_ALLOWLIST = frozenset(
 WRITE_RPC_ALLOWLIST = frozenset({"OXvT9d", "E1Cajb", "laUYf", "ycV3Nd", "LjmOue", "nV6Qv", "mdpdU", "XwAOJf"})
 PAGE_HOST = "photos.google.com"
 IMAGE_HOSTS = re.compile(r"^(photos\.fife\.usercontent\.google\.com|lh[0-9]\.googleusercontent\.com)$")
+# Where the image host sends a request for a video's bytes: signed, expiring addresses. Reached only by such a redirect
+# (GoogleTransport.fetch_media), never from an RPC answer, and never with a cookie.
+SIGNED_MEDIA_HOSTS = re.compile(
+    r"^(video-downloads\.googleusercontent\.com|r{1,2}[0-9]{1,3}---sn-[a-z0-9-]{1,40}\.googlevideo\.com)$"
+)
 PHOTOS_URL = "https://photos.google.com/"
 
 MIN_INTERVAL = 0.35
@@ -69,16 +74,24 @@ IMAGE_CONCURRENCY = 4
 IMAGE_MIN_INTERVAL = 0.1
 IMAGE_JITTER = 0.05
 UPLOAD_CONCURRENCY = 2
+MEDIA_CONCURRENCY = 2
 QUEUE_WAIT = 30.0
 CONNECT_TIMEOUT, READ_TIMEOUT = 10.0, 20.0
 # curl's read timeout on a streamed body is a low-speed limit, not a total: a body that
 # trickles in keeps the single RPC slot. Any response must be complete within this long.
 BODY_DEADLINE = 30.0
+SLOT_LOOK = 0.5
 MAX_RETRIES = 2
 RETRY_BASE = 1.0
 MAX_REDIRECTS = 3
 RPC_MAX_BYTES = 8 * 1024 * 1024
 IMAGE_MAX_BYTES = 15 * 1024 * 1024
+# Originals and videos go to a sink as they arrive, so their cap is the caller's; the whole body within this long.
+MEDIA_DEADLINE = 1800.0
+# Nothing can interrupt curl while it waits for a first byte, and a disconnect gives running work 30 s to end
+# (ConnectionAdmission.drain): CONNECT_TIMEOUT and this together stay under that.
+MEDIA_STALL = 15
+WRITE_ERROR = 0xFFFFFFFF  # CURL_WRITEFUNC_ERROR: the one answer of a write callback that ends the transfer
 
 FORM_TYPE = "application/x-www-form-urlencoded;charset=UTF-8"
 # The web app's upload requests carry a form content type whatever the bytes are; the chunks in lower case, as recorded.
@@ -87,6 +100,7 @@ UPLOAD_URL = f"https://photos.google.com{upload.UPLOAD_PATH}"
 # Chrome's Accept-Encoding. Templates never carry it (README "Session snapshot"); the transport sets
 # it at Chrome's position and curl decodes these encodings.
 ACCEPT_ENCODING = "gzip, deflate, br, zstd"
+MEDIA_ENCODING = "identity;q=1, *;q=0"
 REFERER = "https://photos.google.com/"
 Headers = Sequence[tuple[str, str]]
 
@@ -168,11 +182,30 @@ def impersonate_target(chromium_major: int) -> str:
 
 
 def host_allowed(url: str) -> bool:
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    if parts.scheme != "https" or parts.port not in (None, 443) or parts.username or parts.password:
+    if not _https(url):
         return False
+    host = (urlsplit(url).hostname or "").lower()
     return host == PAGE_HOST or bool(IMAGE_HOSTS.match(host))
+
+
+def _https(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        return parts.scheme == "https" and parts.port in (None, 443) and not (parts.username or parts.password)
+    except ValueError:  # a port that is no number, a broken IPv6 host
+        return False
+
+
+def _image_url(url: str) -> bool:
+    return host_allowed(url) and bool(IMAGE_HOSTS.match((urlsplit(url).hostname or "").lower()))
+
+
+def _signed_media_url(url: str) -> bool:
+    return _https(url) and bool(SIGNED_MEDIA_HOSTS.match((urlsplit(url).hostname or "").lower()))
+
+
+def _log_host(host: str) -> str:
+    return "googlevideo.com" if host.endswith(".googlevideo.com") else host  # the full name tells the network
 
 
 class NetworkError(Exception):
@@ -195,7 +228,30 @@ class HttpResponse:
         return self.headers.get("content-type", "").split(";")[0].strip().lower()
 
 
+class _Page(Exception):
+    """A streamed answer turned out to be a web page."""
+
+    def __init__(self, answer: HttpResponse) -> None:
+        super().__init__()
+        self.answer = answer
+
+
+class Stopped(Exception):
+    """The sink of a streamed body wants no more of it."""
+
+
 class Sender(Protocol):
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Headers,
+        max_bytes: int,
+        on_head: Callable[[HttpResponse], None],
+        sink: Callable[[bytes], None],
+    ) -> HttpResponse: ...
+
     def send(
         self,
         method: str,
@@ -269,9 +325,131 @@ class CurlSender:
             raise NetworkError(type(exc).__name__) from None
         finally:
             response.close()
-        headers_out = {str(k).lower(): str(v) for k, v in response.headers.items()}
-        set_cookies = [str(v) for v in response.headers.get_list("set-cookie")]
-        return HttpResponse(response.status_code, headers_out, b"".join(chunks), set_cookies)
+        return _head(response, b"".join(chunks))
+
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Headers,
+        max_bytes: int,
+        on_head: Callable[[HttpResponse], None],
+        sink: Callable[[bytes], None],
+    ) -> HttpResponse:
+        """One request whose 200 body goes to ``sink`` piece by piece, after ``on_head`` saw the answer's head; any
+        other answer's body is dropped. ``on_head`` and ``sink`` end the transfer by raising.
+
+        They run inside curl's own write callback, on this thread: a sink that is slow slows the network down, and
+        nothing is queued (``stream=True`` would queue the whole body in memory). A connection of its own, since the
+        head has to be read by a header callback. The answer must say its length and arrive in full, unencoded."""
+        from curl_cffi import CurlOpt
+        from curl_cffi import requests as curl_requests
+
+        lines: list[bytes] = []
+        heads: list[HttpResponse] = []
+        ended: list[Exception] = []
+        total, deadline = 0, time.monotonic() + MEDIA_DEADLINE
+
+        def on_line(line: bytes) -> int:
+            if line.startswith(b"HTTP/"):
+                lines.clear()  # an interim answer came before this one
+            lines.append(bytes(line))
+            return len(line)
+
+        def head() -> HttpResponse:
+            if not heads:
+                heads.append(_parse_head(lines))
+                if heads[0].status == 200:
+                    declared = heads[0].headers.get("content-length", "")
+                    if heads[0].content_type != "text/html":  # a page is the caller's to classify, by its head
+                        if heads[0].headers.get("content-encoding", "identity") != "identity":
+                            raise NetworkError("EncodedMedia")
+                        if not declared.isdigit():
+                            raise NetworkError("NoLength")
+                        if int(declared) > max_bytes:
+                            raise BodyTooLarge
+                    on_head(heads[0])
+            return heads[0]
+
+        def on_body(chunk: bytes) -> int:
+            nonlocal total
+            if ended:
+                return WRITE_ERROR
+            try:
+                if head().status != 200:
+                    raise _Enough
+                total += len(chunk)
+                if total > max_bytes:
+                    raise BodyTooLarge
+                if time.monotonic() > deadline:
+                    raise NetworkError("BodyDeadline")
+                sink(bytes(chunk))
+            except Exception as exc:  # an exception must not cross curl: end the transfer and raise it below
+                ended.append(exc)
+                return WRITE_ERROR
+            return len(chunk)
+
+        with curl_requests.Session(
+            impersonate=self.impersonate,  # type: ignore[arg-type]
+            default_headers=False,
+            allow_redirects=False,
+            discard_cookies=True,
+            max_redirects=0,
+            curl_options={
+                CurlOpt.HEADERFUNCTION: on_line,
+                # Not the timeout argument: without stream=True it is a limit on the whole transfer.
+                CurlOpt.CONNECTTIMEOUT_MS: int(CONNECT_TIMEOUT * 1000),
+                CurlOpt.LOW_SPEED_LIMIT: 1,
+                CurlOpt.LOW_SPEED_TIME: MEDIA_STALL,
+                CurlOpt.TIMEOUT_MS: int(MEDIA_DEADLINE * 1000),
+            },
+        ) as session:
+            try:
+                session.request(
+                    method,  # type: ignore[arg-type]
+                    url,
+                    headers=list(headers),  # type: ignore[arg-type]
+                    accept_encoding=None,
+                    content_callback=on_body,
+                    allow_redirects=False,
+                    timeout=None,
+                )
+            except self._errors as exc:
+                if not ended:
+                    raise NetworkError(type(exc).__name__) from None
+        if ended and not isinstance(ended[0], _Enough):
+            raise ended[0]
+        answer = head()  # also for an answer without a body
+        if answer.status == 200 and str(total) != answer.headers.get("content-length"):
+            raise NetworkError("ShortBody")
+        return answer
+
+
+class _Enough(Exception):
+    """The head said all there was to know."""
+
+
+def _parse_head(lines: Sequence[bytes]) -> HttpResponse:
+    """Status and headers from the raw header lines of one answer."""
+    text = [line.decode("latin-1").strip() for line in lines]
+    match = re.match(r"HTTP/[0-9.]+ ([0-9]{3})", text[0] if text else "")
+    if not match:
+        raise NetworkError("NoHead")
+    headers: dict[str, str] = {}
+    cookies: list[str] = []
+    for name, colon, value in (line.partition(":") for line in text[1:]):
+        if colon and name.strip().lower() == "set-cookie":
+            cookies.append(value.strip())
+        elif colon:
+            headers[name.strip().lower()] = value.strip()
+    return HttpResponse(int(match.group(1)), headers, b"", cookies)
+
+
+def _head(response: Any, body: bytes) -> HttpResponse:
+    headers = {str(k).lower(): str(v) for k, v in response.headers.items()}
+    set_cookies = [str(v) for v in response.headers.get_list("set-cookie")]
+    return HttpResponse(response.status_code, headers, body, set_cookies)
 
 
 @dataclass(frozen=True)
@@ -310,9 +488,13 @@ class Pacer:
         self._last_start: float | None = None  # (reserved) start of the previous request
 
     @contextmanager
-    def slot(self) -> Iterator[None]:
-        if not self._slots.acquire(timeout=self.queue_wait):
-            raise PhotosError("busy", log_detail="queue wait exceeded")
+    def slot(self, stopped: Callable[[], bool] = lambda: False) -> Iterator[None]:
+        """``stopped``: looked at while waiting; the slot is then given at once or not at all (``busy``)."""
+        waited = 0.0
+        while not self._slots.acquire(timeout=min(SLOT_LOOK, self.queue_wait)):
+            waited += SLOT_LOOK
+            if waited >= self.queue_wait or stopped():
+                raise PhotosError("busy", log_detail="queue wait exceeded")
         try:
             yield
         finally:
@@ -384,6 +566,7 @@ class GoogleTransport:
         pacer: Pacer | None = None,
         image_pacer: Pacer | None = None,
         upload_pacer: Pacer | None = None,
+        media_pacer: Pacer | None = None,
         clock: Callable[[], float] = time.time,
         on_dead: Callable[[int, str], None] | None = None,
     ) -> None:
@@ -399,6 +582,7 @@ class GoogleTransport:
             concurrency=IMAGE_CONCURRENCY, min_interval=IMAGE_MIN_INTERVAL, jitter=IMAGE_JITTER
         )
         self.upload_pacer = upload_pacer or Pacer(concurrency=UPLOAD_CONCURRENCY)
+        self.media_pacer = media_pacer or Pacer(concurrency=MEDIA_CONCURRENCY)
         self._clock = clock
         self._ctx: _Context | None = None
         # Image fetches run concurrently with each other and with RPCs: guard shared state.
@@ -422,6 +606,7 @@ class GoogleTransport:
             pacer=self.pacer,
             image_pacer=self.image_pacer,
             upload_pacer=self.upload_pacer,
+            media_pacer=self.media_pacer,
             clock=self._clock,
             on_dead=self._on_dead,
         )
@@ -574,6 +759,128 @@ class GoogleTransport:
             if status in (403, 404, 410):
                 raise PhotosError("item_unavailable", log_detail=f"{status} from {final_host}")
             raise PhotosError("upstream_error", log_detail=f"{status} from {final_host}")
+
+    def fetch_media(
+        self,
+        url: str,
+        *,
+        max_bytes: int,
+        on_head: Callable[[HttpResponse], None],
+        sink: Callable[[bytes], None],
+        stopped: Callable[[], bool] = lambda: False,
+    ) -> None:
+        """Stream the bytes behind one image-host URL (an original photo, a video) into ``sink``, in a slot of its own
+        so a long transfer holds up nothing else. A video's bytes are on ``SIGNED_MEDIA_HOSTS``, one redirect away.
+        Like a thumbnail, it is one item: its failure never decides the session's fate, and it costs one unit of the
+        same budget. ``on_head`` or ``sink`` may raise ``Stopped`` to end it early, which is no failure; once
+        ``stopped`` says so, no further request is made.
+
+        Retried only before the first byte: afterwards the sink already holds a part."""
+        if not _image_url(url):
+            raise PhotosError("item_unavailable", log_detail="media URL outside the image allowlist")
+        with self.media_pacer.slot(stopped):
+            if stopped():
+                return
+            ctx = self._context()
+            self.state.take("thumb")
+            current = url
+            for _ in range(MAX_REDIRECTS + 1):
+                response = self._stream(ctx, current, max_bytes, on_head, sink, stopped)
+                if response is None:
+                    return
+                host = _log_host((urlsplit(current).hostname or "").lower())
+                if response.status == 429:
+                    raise self._fail(ctx, "blocked", f"429 from {host}")
+                if 300 <= response.status < 400:
+                    target = urljoin(current, response.headers.get("location", ""))
+                    code = _redirect_code(target)
+                    if code in ("session_expired", "consent_required"):
+                        raise PhotosError("media_session_required", log_detail="media redirected to sign-in or consent")
+                    if code is not None:
+                        raise self._fail(ctx, code, "media redirected")
+                    if not _image_url(target) and not _signed_media_url(target):
+                        raise PhotosError(
+                            "item_unavailable", log_detail=f"redirect to a host outside the allowlist from {host}"
+                        )
+                    current = target
+                    continue
+                if response.status == 200:  # refused by _stream: a page, not media
+                    raise PhotosError("media_session_required", log_detail=f"HTML from {host}")
+                if response.status == 401:
+                    raise PhotosError("media_session_required", log_detail=f"401 from {host}")
+                if response.status in (403, 404, 410):
+                    raise PhotosError("item_unavailable", log_detail=f"{response.status} from {host}")
+                raise PhotosError("upstream_error", log_detail=f"{response.status} from {host}")
+            raise PhotosError("upstream_error", log_detail="too many redirects")
+
+    def _stream(
+        self,
+        ctx: _Context,
+        url: str,
+        max_bytes: int,
+        on_head: Callable[[HttpResponse], None],
+        sink: Callable[[bytes], None],
+        stopped: Callable[[], bool],
+    ) -> HttpResponse | None:
+        """One hop of ``fetch_media``: None once the body is in the sink (or the sink stopped it), else the answer."""
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        cookie = None
+        if _image_url(url):
+            with self._cookie_lock:
+                cookie = ctx.cookies.header_for(host, parts.path or "/", self._clock())
+        # The file's own bytes, as Chrome asks for media: an encoded answer would hide its length.
+        headers = [
+            (name, MEDIA_ENCODING if name == "accept-encoding" else value)
+            for name, value in headers_for(ctx.snapshot, "image", "GET", cookie)
+        ]
+        sent = 0
+
+        def head(answer: HttpResponse) -> None:
+            if answer.content_type == "text/html":
+                raise _Page(answer)
+            on_head(answer)
+
+        def body(chunk: bytes) -> None:
+            nonlocal sent
+            sent += len(chunk)
+            sink(chunk)
+
+        for attempt in range(MAX_RETRIES + 1):
+            self.media_pacer.space()
+            if stopped():
+                return None
+            started = time.monotonic()
+            status: Any = None
+            try:
+                answer = ctx.sender.stream("GET", url, headers=headers, max_bytes=max_bytes, on_head=head, sink=body)
+                status = answer.status
+            except _Page as page:
+                status = "html"
+                return page.answer
+            except Stopped:
+                status = "stopped"
+                return None
+            except BodyTooLarge:
+                status = "too_large"
+                raise PhotosError("item_unavailable", log_detail="media body over its cap") from None
+            except NetworkError as exc:
+                status = f"network:{exc}"
+                if sent or attempt == MAX_RETRIES:
+                    raise PhotosError("upstream_error", log_detail="network error on a media body") from None
+                self.media_pacer.backoff(attempt)
+                continue
+            finally:
+                self.media_pacer.done()
+                self._event("http", kind="media", rpcids="media", host=_log_host(host), status=status, bytes=sent,
+                            ms=_ms(started))  # fmt: skip
+            if answer.status == 200:
+                return None
+            if answer.status >= 500 and attempt < MAX_RETRIES:
+                self.media_pacer.backoff(attempt)
+                continue
+            return answer
+        raise AssertionError("unreachable")
 
     def probe_page(self, *, with_cookies: bool) -> HttpResponse:
         """One GET of the app page, redirects not followed, for ``photos_mcp.capture``.

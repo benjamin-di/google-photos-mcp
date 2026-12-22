@@ -316,13 +316,23 @@ def test_into_an_album_is_checked_first_and_read_back(svc, library, tmp_path):
     new = result["item"]["id"]
     assert library.writes[-1] == [("E1Cajb", [[new], ALBUM])]
     assert result["album"]["id"] == ALBUM and result["album"]["added"] == 1 and result["album"]["count"] == 6
-    shared = svc.upload(staged(tmp_path, JPEG, "b.jpg"), SHARED)
-    assert library.writes[-1][0][0] == "laUYf" and shared["album"]["added"] == 1
-    # A link checked its album when it was made: per file only the add, no reads.
+    # A link checked its album when it was made: per file the add and, before it, whether it is still private.
     reads = library.seen.count("snAcKc")
     quick = svc.upload(staged(tmp_path, make_image(20, 20, "GIF"), "c.gif"), ALBUM, check_album=False)
     assert library.seen.count("snAcKc") == reads and quick["album"] == {
         "id": ALBUM, "url": f"https://photos.google.com/album/{ALBUM}", "added": None}  # fmt: skip
+
+
+def test_an_upload_never_goes_into_a_shared_album(svc, library, tmp_path):
+    with pytest.raises(PhotosError) as caught:
+        svc.upload(staged(tmp_path), SHARED)
+    assert caught.value.code == "shared_album" and library.uploads == [] and library.writes == []
+    # An upload link's album, shared after the link was made: the file is in the library, not in the album.
+    svc.private_album(ALBUM)
+    library.shared.add(ALBUM)  # a moment later
+    result = svc.upload(staged(tmp_path), ALBUM, check_album=False)
+    assert result["item"]["id"].startswith("AF1QipNEWITEM") and result["album"]["error"]["code"] == "shared_album"
+    assert [w[0][0] for w in library.writes] == ["mdpdU"]
 
 
 def test_a_wrong_album_fails_before_anything_is_sent(svc, library, tmp_path):
@@ -340,8 +350,7 @@ def test_the_write_budget_stops_an_upload_before_it_is_sent(svc, library, tmp_pa
 
 
 def test_a_failed_album_step_still_reports_the_item(svc, library, tmp_path):
-    library.titles.pop(ALBUM)
-    library.albums.pop(ALBUM)  # deleted after the link checked it
+    library.albums.pop(ALBUM)  # gone from everywhere but the list
 
     def gone(payloads_):
         if payloads_[0].rpcid == "E1Cajb":
@@ -509,6 +518,40 @@ def test_the_deadline_covers_every_hop():
             "https://a.example.com/x", lambda _: None, resolver=resolver(table), session_factory=slow, monotonic=clock
         )
     assert caught.value.code == "fetch_failed" and len(sessions.made) == 1
+
+
+def test_an_operators_host_list_covers_every_hop_and_nothing_is_resolved_or_sent_elsewhere():
+    asked: list[str] = []
+
+    def no_lookup(host):
+        asked.append(host)
+        return ["93.184.215.14"]
+
+    for url in ("https://other.example.com/?seen=secret", "https://media.example.com.evil.example/x"):
+        with pytest.raises(PhotosError) as caught:
+            fetch.fetch(url, lambda _: None, hosts=frozenset({"media.example.com"}), resolver=no_lookup,
+                        session_factory=FakeSessions([]))  # fmt: skip
+        assert caught.value.code == "host_not_allowed"
+    assert asked == []
+    away = FakeSessions([FakeResponse(302, {"location": "https://other.example.com/x"})])
+    with pytest.raises(PhotosError) as caught:
+        fetch.fetch("https://media.example.com/x", lambda _: None, hosts=frozenset({"media.example.com"}),
+                    resolver=no_lookup, session_factory=away)  # fmt: skip
+    assert caught.value.code == "host_not_allowed" and asked == ["media.example.com"] and len(away.made) == 1
+
+
+def test_the_host_list_setting():
+    from photos_mcp.config import Settings, StartupConfigError
+
+    env = {"GOOGLE_PHOTOS_EXPECTED_EMAIL": "owner@example.com"}
+    assert Settings.from_env(env).upload_url_hosts is None
+    listed = Settings.from_env({**env, "PHOTOS_UPLOAD_URL_HOSTS": " Media.example.com, a.example.com"})
+    assert listed.upload_url_hosts == {"media.example.com", "a.example.com"}
+    assert Settings.from_env({**env, "PHOTOS_UPLOAD_URL_HOSTS": ""}).upload_url_hosts is None  # as every setting
+    assert Settings.from_env({**env, "PHOTOS_UPLOAD_URL_HOSTS": "none"}).upload_url_hosts == frozenset()
+    for bad in (",", "https://media.example.com", "*.example.com"):
+        with pytest.raises(StartupConfigError):
+            Settings.from_env({**env, "PHOTOS_UPLOAD_URL_HOSTS": bad})
 
 
 def test_an_error_answer_is_fetch_failed():

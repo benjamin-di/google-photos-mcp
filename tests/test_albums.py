@@ -36,6 +36,7 @@ class Albums(FakeTransport):
         self.writes: list[list[tuple[str, list]]] = []
         self.fail_write: PhotosError | None = None
         self.album_lists = 0
+        self.shared, self.unlisted = {SHARED}, set()
 
     def rpc(self, payloads_):
         from photos_mcp.transport import RpcResult
@@ -46,8 +47,13 @@ class Albums(FakeTransport):
                 self.album_lists += 1
                 payload.payload_id = "generic"
                 records = [
-                    [k, ["https://lh3.googleusercontent.com/FAKE"], {"72930366": [None, t, [], 1, k == SHARED, "AUTH"]}]
+                    [
+                        k,
+                        ["https://lh3.googleusercontent.com/FAKE"],
+                        {"72930366": [None, t, [], 1, k in self.shared, "AUTH"]},
+                    ]
                     for k, t in self.titles.items()
+                    if k not in self.unlisted
                 ]
                 return [RpcResult("Z5xsfc", "generic", [records, None])]
             if payload.rpcid != "snAcKc":
@@ -127,14 +133,97 @@ def test_create_an_album_with_items(svc, google):
             svc.album_create(bad)
 
 
-def test_add_reads_the_outcome_back_and_uses_the_shared_rpc_for_shared_albums(svc, google):
+def test_add_reads_the_outcome_back(svc, google):
     result = svc.album_add(ALBUM, [key(1), key(7)])  # key(1) is already in it
     # Whether the album is shared came from the albums list (its page has members and an auth key either way).
     assert google.writes[-1] == [("E1Cajb", [[key(1), key(7)], ALBUM])] and google.album_lists == 1
     assert result["requested"] == 2 and result["added"] == 1 and result["album"]["count"] == 6
-    shared = svc.album_add(SHARED, [key(8)])
-    assert google.writes[-1] == [("laUYf", [SHARED, [2, None, [[[key(8)]]], None, None, None, [1]]])]
+
+
+def test_a_shared_album_takes_photos_only_through_its_own_tool(svc, google):
+    with pytest.raises(PhotosError) as caught:
+        svc.album_add(SHARED, [key(8)])
+    error = caught.value.payload()
+    assert error["code"] == "shared_album" and error["album"] == {"id": SHARED, "title": "Family", "count": 1}
+    assert "photos_album_add_shared" in error["next_step"] and error["retryable"] is False
+    with pytest.raises(PhotosError) as caught:  # the title the person approves must be the album's own
+        svc.album_add_shared(SHARED, "Trip", [key(8)])
+    assert caught.value.code == "invalid_argument"
+    with pytest.raises(PhotosError) as caught:
+        svc.album_add_shared(ALBUM, "Trip", [key(8)])
+    assert caught.value.code == "invalid_argument" and google.writes == []
+    assert svc.status()["budgets"]["write_left"] == 500
+    shared = svc.album_add_shared(SHARED, "Family", [key(8)])
+    assert google.writes == [[("laUYf", [SHARED, [2, None, [[[key(8)]]], None, None, None, [1]]])]]
     assert shared["album"]["shared"] is True and shared["added"] == 1
+
+
+def test_an_album_shared_since_it_was_last_seen_is_noticed(svc, google):
+    svc.albums()
+    google.shared.add(ALBUM)  # the person shares it in the app
+    with pytest.raises(PhotosError) as caught:
+        svc.album_add(ALBUM, [key(8)])
+    assert caught.value.code == "shared_album"
+    with pytest.raises(PhotosError) as caught:
+        svc.album_delete(ALBUM)
+    assert caught.value.code == "invalid_argument" and google.writes == []
+
+
+def test_a_shared_album_that_left_the_list_gets_no_removal_meant_for_a_private_one(svc, google):
+    svc.albums()
+    google.unlisted.add(SHARED)
+    with pytest.raises(PhotosError) as caught:
+        svc.album_remove(SHARED, [key(9)])
+    assert caught.value.code == "invalid_argument" and google.writes == []
+    assert caught.value.mutation == {"phase": "before_write", "definitely_unsent": True}
+    assert svc.status()["budgets"]["write_left"] == 500
+
+
+def test_an_album_missing_from_the_list_is_never_taken_as_private(svc, google, clock):
+    google.unlisted.add(ALBUM)
+    for change in (
+        lambda: svc.album_add(ALBUM, [key(8)]),
+        lambda: svc.album_add_shared(ALBUM, "Trip", [key(8)]),
+        lambda: svc.album_delete(ALBUM),
+        lambda: svc.album_remove(ALBUM, [key(1)]),
+    ):
+        with pytest.raises(PhotosError) as caught:
+            change()
+        assert caught.value.code == "invalid_argument"
+    assert google.writes == []
+    # One this server made moments ago may not have reached Google's list yet; later that no longer explains it.
+    new = svc.album_create("Picks")["album"]["id"]
+    google.unlisted.add(new)
+    assert svc.album_add(new, [key(1)])["added"] == 1
+    # Once it was listed, its absence means something again, however new it is.
+    listed = svc.album_create("Later shared")["album"]["id"]
+    google.shared.add(listed)
+    google.unlisted.discard(listed)
+    svc.albums()
+    google.unlisted.add(listed)
+    writes = len(google.writes)
+    for change in (lambda: svc.album_add(listed, [key(1)]), lambda: svc.album_remove(listed, [key(1)])):
+        with pytest.raises(PhotosError):
+            change()
+    assert len(google.writes) == writes
+
+
+def test_the_grace_of_a_new_album_is_judged_once_googles_list_has_been_read(svc, google, clock):
+    new = svc.album_create("Picks")["album"]["id"]
+    google.unlisted.add(new)
+    clock.now += 119
+    assert svc.album_add(new, [key(1)])["added"] == 1
+    lookup = google.rpc
+
+    def slow_lookup(payloads_):
+        if payloads_[0].rpcid == "Z5xsfc":
+            clock.now += 10  # the grace runs out meanwhile
+        return lookup(payloads_)
+
+    google.rpc = slow_lookup
+    with pytest.raises(PhotosError) as caught:
+        svc.album_add(new, [key(2)])
+    assert caught.value.code == "invalid_argument" and google.albums[new] == [key(1)]
 
 
 def test_remove_takes_out_only_what_the_album_holds(svc, google):

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -18,15 +19,15 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import IO, Any, Protocol, TypeVar
 
-from . import __version__, accounts, rpc
+from . import __version__, accounts, frames, rpc
 from .accounts import Account
 from .cache import ThumbCache
 from .cursors import CursorState, CursorStore, scope_of
 from .errors import PhotosError, invalid
-from .images import MAX_PX, TILE_MAX, Tile, contact_sheet, to_jpeg
+from .images import MAX_PX, TILE_MAX, Tile, contact_sheet, shape_of, to_jpeg
 from .session import Snapshot
 from .state import StateStore
-from .transport import RpcResult
+from .transport import HttpResponse, RpcResult, Stopped
 from .upload import CommitUpload, Staged, parse_created, parse_matches
 from .vendor.gpwc import album_payloads, payloads, trash_payloads
 from .vendor.gpwc.payloads import Payload
@@ -64,6 +65,10 @@ CANARY_TRANSIENT = frozenset({"upstream_error", "busy", "internal_error", "stale
 CANARY_MAX_AGE = 3 * 3600
 CANARY_MAX_FUTURE = 5 * 60  # a verified_at further ahead than this is not trusted
 CANARY_PX = 256
+CANARY_PAGES = 3  # an empty page that names a next one is not an empty library either
+CANARY_ITEMS = 3  # one item without an image (a video Google still processes) is not an outage
+# An album made here may take a moment to reach Google's own list; until then it is this account's own.
+CREATED_GRACE = 120.0
 # Links that open an item or album on photos.google.com (the person's own browser signs them in).
 PHOTO_URL = "https://photos.google.com/photo/{}"
 ALBUM_URL = "https://photos.google.com/album/{}"
@@ -91,6 +96,9 @@ INFO_CHUNK = 25
 TRASH_SCAN_PAGES = 10
 SHOW_MAX = 12
 SHOW_PX = 320
+MEDIA_MAX_BYTES = 2 * 1024**3  # the largest original photos_download hands on
+FRAME_PX = 512
+FRAMES_SHEET_TILE = 512
 DETAILS_MAX = 20
 
 
@@ -107,6 +115,16 @@ class Transport(Protocol):
 
     def fetch_image(self, url: str) -> bytes: ...
 
+    def fetch_media(
+        self,
+        url: str,
+        *,
+        max_bytes: int,
+        on_head: Callable[[HttpResponse], None],
+        sink: Callable[[bytes], None],
+        stopped: Callable[[], bool] = ...,
+    ) -> None: ...
+
     def current_snapshot(self) -> Snapshot | None: ...
 
 
@@ -118,10 +136,29 @@ class ItemMeta:
 
 
 @dataclass(frozen=True)
+class MediaSource:
+    """Where Google serves an item's own bytes. The URL stays inside this server."""
+
+    key: str
+    url: str
+    is_video: bool
+    filename: str | None
+    size_bytes: int | None  # of the file that was uploaded
+
+
+@dataclass(frozen=True)
 class _Page:
     items: list[Any]
     next_token: str | None
     extra: Any = None
+
+
+def media_url(info: rpc.ItemInfo) -> str | None:
+    """The uploaded file of a photo; for a video Google's download (recorded live: the uploaded file itself for a
+    phone's MOV, a full-size MP4 for others)."""
+    if info.is_video:
+        return re.sub(r"=[^/]*$", "", info.thumbnail_url) + "=dv" if info.thumbnail_url else None
+    return info.download_url
 
 
 def sized_url(base: str, px: int) -> str:
@@ -288,6 +325,7 @@ class PhotosService:
         self._album_auth: dict[str, str | None] = {}
         self._extras: dict[str, Any] = {}  # per scope: the latest page's extra (album title/count)
         self._album_shared: dict[str, bool] = {}
+        self._created_albums: dict[str, float] = {}  # albums this server made, until the list surely holds them
         self._canary_lock = threading.Lock()
         # (checked_at, generation checked, ok, code)
         self._canary: tuple[float, int | None, bool, str | None] | None = None
@@ -500,6 +538,8 @@ class PhotosService:
             )
             page = rpc.parse_library_page(self._one(payload, required=True))
             if not page.items:
+                if page.next_token:
+                    continue  # Google counts items it then leaves out: an empty page is not the library's end
                 break  # nothing this old: the library starts later
             same_day = [r for r in page.items if local_date(r.taken_ts, r.tz_offset) == target]
             oldest = local_date(page.items[-1].taken_ts, page.items[-1].tz_offset)
@@ -564,6 +604,7 @@ class PhotosService:
                 for album in albums:
                     self._album_auth[album.album_key] = album.auth_key
                     self._album_shared[album.album_key] = album.is_shared
+                    self._created_albums.pop(album.album_key, None)
             return _Page(albums, next_token)
 
         albums, next_cursor, coverage = self._paged(scope_of("albums"), cursor, limit, fetch)
@@ -625,6 +666,7 @@ class PhotosService:
             raise PhotosError("refused", log_detail="OXvT9d returned no album key")
         with self._lock:
             self._album_shared[key] = False
+            self._created_albums[key] = self._clock()
         self.state.audit({"action": "created", "album": key})
         added = 0
         if keys:
@@ -635,17 +677,29 @@ class PhotosService:
         return {"album": after, "created": True, "requested": len(keys), "added": added, "freshness": self._freshness()}
 
     def album_add(self, album_id: str, ids: list[str]) -> dict[str, Any]:
-        """Add up to 50 items (ids from search or list) to an album; Google keeps one copy of an item already in it.
-        The outcome is read back from the album."""
+        """Add up to 50 items (ids from search or list) to an album only this account sees; Google keeps one copy of
+        an item already in it. A shared album is refused (``album_add_shared``). The outcome is read back."""
         key = _album_key(album_id)
         keys = check_ids(ids, ALBUM_ITEMS_MAX)
-        before = self._album_state(key)
+        before = self.private_album(key)
+        return self._album_add(key, keys, before, album_payloads.AddItemsToExistingAlbum(keys, key))
+
+    def album_add_shared(self, album_id: str, album_title: str, ids: list[str]) -> dict[str, Any]:
+        """Add up to 50 items to a shared album, where everyone in it sees them. ``album_title`` must be the album's
+        title now, so the person's approval of the call names the album and not only its id."""
+        key = _album_key(album_id)
+        keys = check_ids(ids, ALBUM_ITEMS_MAX)
+        before = self._album_state(key, fresh=True)
+        self._known_sharing(before)
+        if not before["shared"]:
+            raise invalid("this album is not shared: use photos_album_add")
+        title = album_title.strip() if isinstance(album_title, str) else ""
+        if title != (before.get("title") or "").strip():
+            raise invalid("album_title is not this album's title: read it from photos_albums and ask the person again")
+        return self._album_add(key, keys, before, album_payloads.AddItemsToExistingSharedAlbum(keys, key))
+
+    def _album_add(self, key: str, keys: list[str], before: dict[str, Any], payload: Payload) -> dict[str, Any]:
         self.state.take("write", len(keys))
-        payload = (
-            album_payloads.AddItemsToExistingSharedAlbum(keys, key)
-            if before["shared"]
-            else album_payloads.AddItemsToExistingAlbum(keys, key)
-        )
         self._write([payload], action="add", album=key, items=len(keys))
         after = self._album_state(key)
         return {
@@ -655,6 +709,27 @@ class PhotosService:
             "freshness": self._freshness(),
         }
 
+    def private_album(self, album_id: str) -> dict[str, Any]:
+        """The album as Google shows it now, refused with ``shared_album`` when other people see it."""
+        album = self._album_state(_album_key(album_id), fresh=True)
+        self._known_sharing(album)
+        if album["shared"]:
+            raise self._shared_album(album)
+        return album
+
+    @staticmethod
+    def _shared_album(album: dict[str, Any]) -> PhotosError:
+        shown = _compact({k: album.get(k) for k in ("id", "title", "count")})
+        return PhotosError("shared_album", album=shown)
+
+    @staticmethod
+    def _known_sharing(album: dict[str, Any]) -> None:
+        if album["shared"] is None:
+            raise invalid(
+                "this album is not in the account's album list, so whether other people see it cannot be told: "
+                "change it in the Google Photos app"
+            )
+
     def album_remove(self, album_id: str, ids: list[str]) -> dict[str, Any]:
         """Remove up to 50 items from an album (they stay in the library). Only the ids its own listing holds are
         removed (Google's remove RPC names no album, so a key from another album would act there); the outcome is
@@ -663,7 +738,8 @@ class PhotosService:
         try:
             key = _album_key(album_id)
             keys = check_ids(ids, ALBUM_ITEMS_MAX)
-            before = self._album_state(key)
+            before = self._album_state(key, fresh=True)
+            self._known_sharing(before)  # the two kinds of album take different removal RPCs
             found = list(self._find_in_album(key, keys))
             if not found:
                 raise invalid("none of these ids is in this album: use the ids photos_list(source=album) gives")
@@ -694,7 +770,8 @@ class PhotosService:
         """Delete one of this account's own albums (its photos stay in the library), read back: the album no longer
         opens. A shared album is left to the app (deleting it changes it for everyone in it)."""
         key = _album_key(album_id)
-        state = self._album_state(key)
+        state = self._album_state(key, fresh=True)
+        self._known_sharing(state)
         if state["shared"]:
             raise invalid(
                 "this is a shared album: delete or leave it in the Google Photos app (it changes the album for "
@@ -706,6 +783,7 @@ class PhotosService:
         with self._lock:
             self._album_shared.pop(key, None)
             self._album_auth.pop(key, None)
+            self._created_albums.pop(key, None)
         album = {"id": key, "title": state.get("title"), "count": state.get("count")}
         return {"album": album, "deleted": gone, "freshness": self._freshness()}
 
@@ -780,18 +858,15 @@ class PhotosService:
 
     # -- uploads -------------------------------------------------------------------------------------------------
 
-    def album(self, album_id: str) -> dict[str, Any]:
-        """One album as Google shows it now: {id, url, title, count, shared}."""
-        return self._album_state(_album_key(album_id))
-
     def upload(self, staged: Staged, album_id: str | None = None, *, check_album: bool = True) -> dict[str, Any]:
         """Add one photo or video (``staged``, see ``upload.Staging``) to the library, and to an album when one is
         given, as the web app's uploader does: a file the library already holds (the same bytes) is not sent again.
 
-        With ``check_album`` the album is read first (a wrong one fails before anything is sent) and again afterwards
-        (``added``); an upload link checked its album when it was made and skips both reads for each file."""
+        With ``check_album`` the album is read first (a wrong or a shared one fails before anything is sent) and again
+        afterwards (``added``); an upload link checked its album when it was made and skips both reads for each file,
+        but still never adds to an album that was shared since."""
         key = _album_key(album_id) if album_id is not None else None
-        before = self._album_state(key) if key and check_album else None
+        before = self.private_album(key) if key and check_album else None
         self.state.take("write", 2 if key else 1)
         matches = parse_matches(self._one(payloads.GetRemoteMatchesByHash([staged.sha1]), required=False))
         existing = matches[0] if matches else None
@@ -828,12 +903,10 @@ class PhotosService:
         """Put a just-uploaded item in its album. The item exists whatever happens here, so a failure is the album's
         own error in the result, never the upload's."""
         try:
-            shared = before["shared"] if before is not None else self._is_shared(key)
-            payload = (
-                album_payloads.AddItemsToExistingSharedAlbum([media_key], key)
-                if shared
-                else album_payloads.AddItemsToExistingAlbum([media_key], key)
-            )
+            # Read again for every file: the album may have been shared since it was last looked at.
+            if self._sharing(key) is not False:
+                raise self._shared_album({"id": key, "title": (before or {}).get("title")})
+            payload = album_payloads.AddItemsToExistingAlbum([media_key], key)
             (data,) = self._write([payload], action="add", album=key, items=1)
             if data is None:
                 raise PhotosError("refused", log_detail=f"{payload.rpcid} returned no data")
@@ -872,8 +945,9 @@ class PhotosService:
             self._pages.clear()
             self._extras.clear()
 
-    def _album_state(self, key: str) -> dict[str, Any]:
-        """The album as Google shows it now (its first page, never from the cache)."""
+    def _album_state(self, key: str, *, fresh: bool = False) -> dict[str, Any]:
+        """The album as Google shows it now (its first page, never from the cache). ``shared`` may come from what this
+        server saw before; with ``fresh`` it is read from Google's list now (None: the list does not hold it)."""
         data = self._one(payloads.GetAlbumPage(key, auth_key=self._album_auth.get(key)), required=False)
         if data is None:
             raise PhotosError("item_unavailable", log_detail="album page missing")
@@ -881,7 +955,10 @@ class PhotosService:
         if page.auth_key:
             with self._lock:
                 self._album_auth.setdefault(key, page.auth_key)
-        shared = self._is_shared(key)
+        with self._lock:
+            shared = self._album_shared.get(key)
+        if fresh or shared is None:
+            shared = self._sharing(key)
         return {
             "id": key,
             "url": ALBUM_URL.format(key),
@@ -890,14 +967,10 @@ class PhotosService:
             "shared": shared,
         }
 
-    def _is_shared(self, key: str) -> bool:
-        """Whether an album is shared, as the albums list says (an album page does not tell: live, private albums
-        have members and an auth key too). Looked up once per album, then kept; an album not found in the list is
-        this account's own."""
-        with self._lock:
-            known = self._album_shared.get(key)
-        if known is not None:
-            return known
+    def _sharing(self, key: str) -> bool | None:
+        """Whether other people see an album, as the albums list says now (an album page does not tell: live, private
+        albums have members and an auth key too). None when the list does not hold it: never taken as private, except
+        for an album this server made moments ago."""
         token: str | None = None
         for _ in range(ALBUM_SCAN_PAGES):
             albums, token = rpc.parse_albums_page(
@@ -907,13 +980,17 @@ class PhotosService:
                 for album in albums:
                     self._album_shared[album.album_key] = album.is_shared
                     self._album_auth.setdefault(album.album_key, album.auth_key)
-                if key in self._album_shared:
+                    self._created_albums.pop(album.album_key, None)  # listed now: its absence later means something
+                if any(album.album_key == key for album in albums):
                     return self._album_shared[key]
             if not token:
                 break
         with self._lock:
-            self._album_shared[key] = False
-        return False
+            made = self._created_albums.get(key)
+            if made is not None and 0 <= self._clock() - made < CREATED_GRACE:  # now, after the search
+                return False
+            self._album_shared.pop(key, None)
+        return None
 
     def _find_in_album(self, key: str, wanted: list[str]) -> dict[str, rpc.RawItem]:
         """The wanted ids that the album's own listing holds, in the order asked (ALBUM_SCAN_PAGES pages at most)."""
@@ -980,6 +1057,95 @@ class PhotosService:
         sheet, width, height = contact_sheet(tiles)
         return {"legend": legend, "width": width, "height": height, "freshness": self._freshness()}, sheet
 
+    def media_sources(self, ids: list[str]) -> list[MediaSource | PhotosError]:
+        """Each item's own bytes, looked up in one request; an item without any is its error, in place."""
+        keys = check_ids(ids, 10)
+        try:
+            data = self._rpc(*[p for key in keys for p in (payloads.GetItemInfo(key), payloads.GetItemInfoExt(key))])
+        except PhotosError as exc:
+            if exc.code not in ITEM_CODES:
+                raise
+            return [exc for _ in keys]
+        out: list[MediaSource | PhotosError] = []
+        for index, key in enumerate(keys):
+            info = rpc.parse_item_info(data[2 * index])
+            ext = rpc.parse_item_info_ext(data[2 * index + 1])
+            url = media_url(info) if info is not None and info.media_key in (None, key) else None
+            if info is None or url is None:
+                out.append(PhotosError("item_unavailable", log_detail="VrseUb gave no address for the item's bytes"))
+                continue
+            size = ext.size_bytes if ext else None
+            if size is not None and size > MEDIA_MAX_BYTES:
+                out.append(invalid(f"this file is larger than {MEDIA_MAX_BYTES // 1024**3} GiB: open its url instead"))
+                continue
+            out.append(MediaSource(key, url, info.is_video, ext.filename if ext else None, size))
+        return out
+
+    def media_head(self, source: MediaSource) -> tuple[str, int]:
+        """(content type, size) of what Google would send now, without its bytes."""
+        heads: list[HttpResponse] = []
+
+        def on_head(head: HttpResponse) -> None:
+            heads.append(head)
+            raise Stopped
+
+        self.stream_media(source, on_head, lambda chunk: None)
+        if not heads:
+            raise PhotosError("upstream_error", log_detail="no answer head for a media address")
+        return heads[0].content_type, int(heads[0].headers["content-length"])  # fetch_media takes no answer without
+
+    def stream_media(
+        self,
+        source: MediaSource,
+        on_head: Callable[[HttpResponse], None],
+        sink: Callable[[bytes], None],
+        stopped: Callable[[], bool] = lambda: False,
+    ) -> None:
+        self._t.fetch_media(source.url, max_bytes=MEDIA_MAX_BYTES, on_head=on_head, sink=sink, stopped=stopped)
+
+    def video_frames(
+        self, item_id: str, count: int = 9, start_s: float | None = None, end_s: float | None = None
+    ) -> tuple[dict[str, Any], bytes]:
+        """Stills from a video, evenly spread over it (or over one stretch of it), as one numbered sheet."""
+        (key,) = check_ids([item_id], 1)
+        if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= frames.MAX_FRAMES:
+            raise invalid(f"count must be between 1 and {frames.MAX_FRAMES}")
+        (data,) = self._rpc(payloads.GetItemInfo(key))
+        info = rpc.parse_item_info(data)
+        if info is None or not info.thumbnail_url:
+            raise PhotosError("item_unavailable", log_detail="VrseUb gave no address for the video")
+        if not info.is_video:
+            raise invalid("this item is a photo: use photos_view")
+        duration = (info.duration_ms or 0) / 1000
+        if duration <= 0:
+            raise PhotosError("item_unavailable", log_detail="the video has no duration yet")
+        start, end = start_s if start_s is not None else 0.0, end_s if end_s is not None else duration
+        if not 0 <= start < end or start >= duration:
+            raise invalid(f"start_s and end_s must be a stretch of this video ({duration:g} s)")
+        moments = frames.spread(count, start, min(end, duration))
+        directory = self.state.path.parent / "uploads"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with frames.turn(), tempfile.TemporaryFile(dir=directory) as video:
+            url = re.sub(r"=[^/]*$", "", info.thumbnail_url) + "=m18"  # Google's own 360p rendition
+
+            def sink(chunk: bytes) -> None:
+                video.write(chunk)
+
+            self._t.fetch_media(url, max_bytes=frames.RENDITION_MAX_BYTES, on_head=lambda head: None, sink=sink)
+            stills = frames.sample(video, moments, FRAME_PX, directory)
+        shown = next((jpeg for jpeg in stills if jpeg), None)
+        if shown is None:
+            raise PhotosError("item_unavailable", log_detail="no frame could be decoded")
+        tiles = [Tile(number, jpeg) for number, jpeg in enumerate(stills, start=1)]
+        shape = shape_of(shown)  # a tile is never larger than the picture in it
+        sheet, width, height = contact_sheet(tiles, min(FRAMES_SHEET_TILE, max(shape)), shape)
+        legend = [
+            {"n": n, "at_s": at} if jpeg else {"n": n, "at_s": at, "missing": True}
+            for n, (at, jpeg) in enumerate(zip(moments, stills, strict=True), start=1)
+        ]
+        about = {"id": key, "url": PHOTO_URL.format(key), "duration_s": round(duration, 1), "legend": legend}
+        return {**about, "width": width, "height": height, "freshness": self._freshness()}, sheet
+
     def status(self) -> dict[str, Any]:
         snapshot = self._t.current_snapshot()
         state = self.state.describe()
@@ -1027,7 +1193,7 @@ class PhotosService:
             self.state.record_error(code)
 
     def canary(self) -> dict[str, Any]:
-        """One real check of the path agents use (a library page of 1 item and its thumbnail).
+        """One real check of the path agents use (a library page and the newest item's thumbnail).
         The verdict is cached CANARY_TTL, or CANARY_RETRY after a transient failure. Freshness
         of the snapshot is judged on every call (``snapshot_stale``). Never raises; never logs
         ids."""
@@ -1066,13 +1232,28 @@ class PhotosService:
 
     def _canary_check(self) -> tuple[bool, str | None]:
         try:
-            # An upstream page of 1 (README "Tools", photos_canary), through the same RPC, parser and thumbnail path.
-            payload = payloads.GetLibraryPageByTakenDate(source="library", page_size=1)
-            items = rpc.parse_library_page(self._one(payload, required=True)).items[:1]
+            # The page agents read, not a page of 1: Google counts items it then leaves out of the answer, so a page
+            # of 1 comes back empty for hours while the library works (live, December 2026).
+            items: list[rpc.RawItem] = []
+            token: str | None = None
+            for _ in range(CANARY_PAGES):
+                payload = payloads.GetLibraryPageByTakenDate(
+                    page_id=token, source="library", page_size=LIBRARY_UPSTREAM_PAGE
+                )
+                page = rpc.parse_library_page(self._one(payload, required=True))
+                items, token = page.items[:CANARY_ITEMS], page.next_token
+                if items or not token:
+                    break
             if not items:
                 raise PhotosError("item_unavailable", log_detail="canary: the library page was empty")
             self._remember(items)
-            self._thumbnail(items[0].media_key, CANARY_PX, use_cache=False)
+            for index, item in enumerate(items, start=1):
+                try:
+                    self._thumbnail(item.media_key, CANARY_PX, use_cache=False)
+                    break
+                except PhotosError as exc:
+                    if exc.code != "item_unavailable" or index == len(items):
+                        raise
         except PhotosError as exc:
             log.warning("canary failed: %s", exc.code)
             self.record_error(exc.code)
@@ -1392,17 +1573,7 @@ class PhotosService:
         transport paces images separately from RPCs). Item-level failures come back in place;
         any other failure aborts the call."""
 
-        def one(key: str) -> tuple[bytes, dict[str, Any], bool] | PhotosError:
-            try:
-                return self._thumbnail(key, px)
-            except PhotosError as exc:
-                return exc
-
-        if len(keys) == 1:
-            results = [one(keys[0])]
-        else:
-            with ThreadPoolExecutor(max_workers=min(THUMB_WORKERS, len(keys)), thread_name_prefix="thumb") as pool:
-                results = list(pool.map(one, keys))
+        results = self._each_thumbnail(keys, px)
         for result in results:
             if isinstance(result, PhotosError) and result.code not in ITEM_CODES:
                 raise result
@@ -1410,6 +1581,50 @@ class PhotosService:
             if isinstance(result, PhotosError):
                 self._log_item(result)
         return results
+
+    def _each_thumbnail(self, keys: list[str], px: int) -> list[tuple[bytes, dict[str, Any], bool] | PhotosError]:
+        def one(key: str) -> tuple[bytes, dict[str, Any], bool] | PhotosError:
+            try:
+                return self._thumbnail(key, px)
+            except PhotosError as exc:
+                return exc
+            except Exception as exc:  # one item's surprise is not the others'
+                log.error("image crashed: %s", type(exc).__name__)
+                return PhotosError("internal_error")
+
+        if len(keys) == 1:
+            return [one(keys[0])]
+        with ThreadPoolExecutor(max_workers=min(THUMB_WORKERS, len(keys)), thread_name_prefix="thumb") as pool:
+            return list(pool.map(one, keys))
+
+    def jpeg_copies(self, keys: list[str], px: int) -> list[tuple[bytes, dict[str, Any], bool] | PhotosError]:
+        """A JPEG per photo, whatever went wrong with one of them in its place. The items are looked up in the
+        library now, all in one request, also when their image is cached."""
+        try:
+            data = self._rpc(*[payloads.GetItemInfo(key) for key in keys])
+        except PhotosError as exc:
+            return [exc for _ in keys]
+        checked: list[PhotosError | None] = []
+        for key, raw in zip(keys, data, strict=True):
+            info = rpc.parse_item_info(raw)
+            try:
+                self._capture_identity(key, raw, info)
+            except PhotosError as exc:
+                checked.append(exc)
+                continue
+            if info is None or not info.thumbnail_url:
+                checked.append(PhotosError("item_unavailable", log_detail="VrseUb gave no thumbnail"))
+            elif info.is_video:
+                checked.append(invalid("this is a video: ask for format=original"))
+            else:
+                checked.append(None)
+                meta = ItemMeta(info.thumbnail_url, False, rpc.iso_time(info.taken_ts, info.tz_offset))
+                with self._lock:
+                    self._meta[key] = meta
+                    self._meta.move_to_end(key)
+        good = [key for key, error in zip(keys, checked, strict=True) if error is None]
+        images = iter(self._each_thumbnail(good, px) if good else [])
+        return [error if error is not None else next(images) for error in checked]
 
     def _thumbnail(self, key: str, px: int, *, use_cache: bool = True) -> tuple[bytes, dict[str, Any], bool]:
         shared_cache = use_cache and not self._conditional

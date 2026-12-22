@@ -28,10 +28,10 @@ def evidence(error, phase):
 def test_applied_removal_then_readback_failure_is_not_unsent(svc, google, failure):
     before = svc._album_state
 
-    def readback(album):
+    def readback(album, **fresh):
         if google.writes:
             raise PhotosError(failure)
-        return before(album)
+        return before(album, **fresh)
 
     svc._album_state = readback
     with pytest.raises(PhotosError) as caught:
@@ -113,10 +113,10 @@ def test_transport_success_returns_once(tmp_path, clock):
 def test_mcp_sanitizes_unexpected_readback_failure_without_losing_uncertainty(svc, google):
     before = svc._album_state
 
-    def readback(album):
+    def readback(album, **fresh):
         if google.writes:
             raise RuntimeError("private-exception-text")
-        return before(album)
+        return before(album, **fresh)
 
     svc._album_state = readback
     result = run(

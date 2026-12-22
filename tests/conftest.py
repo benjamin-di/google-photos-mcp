@@ -71,6 +71,8 @@ class FakeTransport:
         self.responses: dict[str, Any] = responses or {}
         self.calls: list[list[tuple[str, Any]]] = []
         self.gets: list[str] = []
+        self.media: dict[str, Any] = {}
+        self.media_gets: list[str] = []
         self.image: bytes | Callable[[str], bytes] = image if image is not None else make_image(640, 480)
         self.snapshot: Snapshot | None = read_snapshot(SESSION_FIXTURE)
 
@@ -98,6 +100,22 @@ class FakeTransport:
         if callable(self.image):
             return self.image(url)
         return self.image
+
+    def fetch_media(self, url, *, max_bytes, on_head, sink, stopped=lambda: False):
+        """Media by URL from ``self.media``: (content type, bytes) or an error; pieces of 64 KiB."""
+        from photos_mcp.transport import Stopped
+
+        self.media_gets.append(url)
+        answer = self.media[url]
+        if isinstance(answer, PhotosError):
+            raise answer
+        mime, body = answer
+        try:
+            on_head(HttpResponse(200, {"content-type": mime, "content-length": str(len(body))}, b""))
+            for start in range(0, len(body), 65536):
+                sink(body[start : start + 65536])
+        except Stopped:
+            return
 
     def current_snapshot(self):
         return self.snapshot
@@ -221,6 +239,25 @@ class FakeSender:
 
             raise BodyTooLarge
         return response
+
+    def stream(self, method, url, *, headers, max_bytes, on_head, sink):
+        """As CurlSender.stream: a 200's body goes to the sink, any other answer comes back without one."""
+        from photos_mcp.transport import BodyTooLarge, NetworkError
+
+        response = self.send(method, url, headers=headers, max_bytes=10**12)
+        declared = {"content-length": str(len(response.body)), **response.headers}
+        head = HttpResponse(response.status, declared, b"", response.set_cookies)
+        if response.status != 200:
+            return head
+        if len(response.body) > max_bytes:
+            raise BodyTooLarge
+        on_head(head)
+        half = len(response.body) // 2
+        sink(response.body[:half])
+        if response.headers.get("x-test-cut"):
+            raise NetworkError("cut")
+        sink(response.body[half:])
+        return head
 
     def hosts(self) -> list[str]:
         from urllib.parse import urlsplit

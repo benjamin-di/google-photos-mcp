@@ -190,6 +190,8 @@ def build_app(config, *, token, novnc_dir, sign_in=window.sign_in, require_polic
         minutes=20,
         xvfb=os.environ.get("PHOTOS_LOGIN_XVFB", "Xvfb"),
         x11vnc=os.environ.get("PHOTOS_LOGIN_X11VNC", "x11vnc"),
+        # The relay in the server follows every window; one nobody follows (a crash, a lost reply) frees its slot.
+        abandon_after=120,
     )
 
     if deployment is not None:

@@ -170,6 +170,8 @@ def serve() -> None:
         xvfb=xvfb,
         x11vnc=os.environ.get("PHOTOS_LOGIN_X11VNC") or "x11vnc",
         lock=browser_lock,
+        # The relay in the server follows every window; one nobody follows (a crash, a lost reply) frees its slot.
+        abandon_after=120,
     )
     controls = None
     controls_dir = os.environ.get("PHOTOS_CONNECTIONS_CONTROLS_DIR")

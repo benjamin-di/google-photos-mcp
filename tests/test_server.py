@@ -26,18 +26,21 @@ TOOLS = {
     "photos_show",
     "photos_album_create",
     "photos_album_add",
+    "photos_album_add_shared",
     "photos_album_remove",
     "photos_upload",
     "photos_delete",
     "photos_restore",
     "photos_album_delete",
+    "photos_video_frames",
 }
 # The tools that change a library: album changes and uploads.
 CHANGE_TOOLS = {
     "photos_album_create", "photos_album_add", "photos_album_remove", "photos_album_delete", "photos_upload",
-    "photos_delete", "photos_restore",
+    "photos_delete", "photos_restore", "photos_album_add_shared",
 }  # fmt: skip
-DESTRUCTIVE = {"photos_album_remove", "photos_album_delete", "photos_delete"}
+# Taking something away, or showing photos to other people.
+DESTRUCTIVE = {"photos_album_remove", "photos_album_delete", "photos_delete", "photos_album_add_shared"}
 
 
 def run(coro):
@@ -64,11 +67,25 @@ def test_tool_surface_and_annotations(service):
         assert tool.annotations.open_world_hint is (tool.name != "photos_status"), tool.name
 
 
+def test_the_shared_mcp_contract(service):
+    """Names, titles, annotations, no account selector, the untrusted-content rule and the size of the surface."""
+    from mcp_account_kit.testing import assert_mcp_server_contract
+
+    assert_mcp_server_contract(
+        run(_list(create_server(service))),
+        prefix="photos",
+        instructions=INSTRUCTIONS,
+        max_surface_bytes=40_000,
+        expected_write_tools=CHANGE_TOOLS,
+        expected_destructive_tools=DESTRUCTIVE,
+    )
+
+
 def test_instructions_cover_flow_and_stay_compact():
     assert "photos_search -> photos_contact_sheet -> photos_view" in INSTRUCTIONS
     assert "next_step" in INSTRUCTIONS
     assert "send_file" not in INSTRUCTIONS
-    assert len(INSTRUCTIONS) < 2000
+    assert len(INSTRUCTIONS) < 2300
 
 
 def test_search_returns_compact_json(service):

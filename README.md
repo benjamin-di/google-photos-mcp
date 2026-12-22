@@ -6,8 +6,9 @@ dates), **look at** them, show them to the person as a gallery, **add** photos a
 (from the person's phone or computer through a one-time upload page, from a link, or a file
 the assistant has; [Uploading](#uploading)), **delete** them (to the trash, where Google keeps
 them 60 days, and back again) and **organise albums** (create one, add photos, take them out,
-delete it). The tools that take something away are marked destructive, so MCP clients ask the
-person before each call; nothing empties the trash, archives, edits or shares a photo
+delete it). The tools that take something away, and the one that adds photos to an album other
+people are in, are marked destructive, so MCP clients ask the person before each call; nothing
+empties the trash, archives or edits a photo, or changes who an album is shared with
 ([Safety](#safety-and-google-posture)). It serves
 one library, or one per person behind an authenticating proxy ([Accounts](#accounts)), where
 each person connects their own Google account through an authenticated owner page
@@ -133,15 +134,23 @@ MCP client (stdio, or HTTP + bearer) ◀──▶ photos-mcp ─┘   state dir:
 
 - The images and metadata the tools return go to your MCP client and, through it, to the
   model provider it uses.
-- `photos_download` (when `PHOTOS_PUBLIC_URL` is configured) makes JPEG copies for transfer
-  to another tool. Each URL is a credential for one download within 10 minutes. Give it
-  directly to the importing tool; opening it first consumes it. Copies default to 2048 px
-  (up to 4096), contain no original EXIF metadata, and are not originals. Videos are refused.
-  Outstanding copies are held in bounded memory (64 MiB); restarting revokes all links.
-  A reverse proxy must forward only GET/HEAD of `/downloads/<43-character base64url token>`,
-  without a query or Authorization header. WhatsApp clients with URL import can call
-  `send_file(recipient=..., source_url=<returned url>)`; a plain Google Photos item URL
-  opens a sign-in page and cannot substitute for a file download.
+- `photos_download` (when `PHOTOS_PUBLIC_URL` is configured) makes links for transfer to another tool or to the
+  person. Each URL is a credential for one download within 10 minutes. Give it directly to the importing tool;
+  opening it first consumes it. A reverse proxy must forward only GET/HEAD of
+  `/downloads/<43-character base64url token>`, without a query or Authorization header, and must not cut off a long
+  answer. Restarting revokes all links. A plain Google Photos item URL opens a sign-in page and cannot substitute
+  for a file download.
+  - `format=jpeg` (default): copies of photos at 2048 px (up to 4096) without original EXIF metadata, held in bounded
+    memory (64 MiB).
+  - `format=original`: the item's own file, photo or video, up to 2 GiB. **It keeps its metadata, usually with the
+    place it was taken**; the tool says so, so that it is not passed on to others unasked. Making the link asks
+    Google for the file's type and size; the file itself is fetched when the link is opened, through an anonymous
+    file under the state directory's `uploads/`. Each costs one unit of the thumbnail budget. Handing over the whole
+    file uses the link up; a broken download may be tried again, three times in all. A file whose size is no longer
+    the promised one is refused, and disconnecting the account ends a running download (within 25 seconds when Google
+    has not answered yet).
+    At most 4 run at once (2 for one account; others hear 503 and may retry), and a client that takes nothing for a
+    minute, or needs more than 30 for the whole file, is given up.
 - With [sign-in links](#signing-in-with-a-link), the login service keeps each person's browser
   profile, which stays signed in to their **whole Google account** (not only Photos), and
   their snapshot. Whoever runs the server can use both: tell people so before they connect.
@@ -170,10 +179,10 @@ for browser-session expiry, native default/further-account custody and recovery.
 
 ## Tools
 
-All are read-only (`readOnlyHint`) except `photos_album_create`, `photos_album_add`,
+All are read-only (`readOnlyHint`) except `photos_album_create`, `photos_album_add`, `photos_album_add_shared`,
 `photos_album_remove`, `photos_album_delete`, `photos_delete`, `photos_restore`,
-`photos_upload` and `photos_upload_link`. Album removal/deletion and moving items to
-trash are destructive. `photos_connect` is a read-only local entry URL: it creates no
+`photos_upload` and `photos_upload_link`. Album removal/deletion, moving items to
+trash and adding to a shared album (other people see the photos) are marked destructive. `photos_connect` is a read-only local entry URL: it creates no
 sign-in attempt and changes no access. Upload links allocate bounded file-transfer
 capabilities; they are separate from browser identity and agent authorization.
 Gateway tool ceilings and client confirmation remain independent of these annotations.
@@ -188,7 +197,8 @@ argument, never pydantic's raw text.
 | `photos_get` | `ids` ≤10 (one batchexecute for all) | the item shape plus `uploaded_at` (UTC), lat/lon, camera, original width/height, size, duration, albums, `source`, `original_quality` |
 | `photos_on_this_day` | `date` (today), `years` 1–20 (10), `per_year` 1–20 (6) | `{date, years: [{year, items, more}], years_checked}` |
 | `photos_album_create` | `title` (≤200), `ids` ≤50 | the new album `{id, url, title, count, shared}`, `added` |
-| `photos_album_add` | `album_id`, `ids` ≤50 (from search or list) | the album afterwards, `requested`, `added` (from its counts) |
+| `photos_album_add` | `album_id` (an album only this account sees), `ids` ≤50 (from search or list) | the album afterwards, `requested`, `added` (from its counts); a shared album is refused with `shared_album` |
+| `photos_album_add_shared` | `album_id`, `album_title` (must be its title now), `ids` ≤50 | the same, for an album other people are in |
 | `photos_album_remove` | `album_id`, `ids` ≤50 (as the album's own listing gives them), optional `expected_connection` | the album afterwards, `removed` (from its counts) and `not_in_album` (ids it does not hold, left alone) |
 | `photos_album_delete` | `album_id` (one of the account's own albums) | the album and `deleted` (read back: the album no longer opens). Its photos stay in the library |
 | `photos_delete` | `ids` ≤50 (from search or list) | `trashed`, `not_found` (not items of this library) and per id `in_trash` (read back from the trash) |
@@ -198,7 +208,8 @@ argument, never pydantic's raw text.
 | `photos_show` | `items` ≤12 `{id, note}`, `title` | a gallery card for the person ([Photo cards](#photo-cards)); the same data as JSON for other clients |
 | `photos_contact_sheet` | `ids` ≤24 | legend `n → id, date` + one JPEG grid ≤1568 px, numbered tiles, video badge |
 | `photos_view` | `ids` ≤4, `max_px` 256–1568 (1024) | per id a label block (width/height of the returned JPEG) + a JPEG block (videos: poster frame) |
-| `photos_download` | `ids` ≤10, `max_px` 256–4096 (2048); requires `PHOTOS_PUBLIC_URL` | one-time JPEG copy links, expiry, dimensions and size; no originals or video downloads |
+| `photos_download` | `ids` ≤10, `format` jpeg\|original, `max_px` 256–4096 (2048, jpeg only); requires `PHOTOS_PUBLIC_URL` | one-time links with expiry, type and size; `original` true (the uploaded file), false (a JPEG copy, or Google's full-size MP4 of a video) or null (cannot tell) |
+| `photos_video_frames` | `id`, `count` 1–16 (9), `start_s`, `end_s` | legend `n → at_s`, `duration_s` + one JPEG sheet of stills; needs the `video` extra (in the image) |
 | `photos_status` | – | account, generation, snapshot age, breaker, budgets left, cache, last error |
 | `photos_canary` | – | `{ok, code, checked_at, cached, snapshot_age_s, generation}` (monitoring) |
 | `photos_connect` | – | the authenticated owner's connections entry: `{url, expires_at: null, account_id, signed_in, next_step}` ([Signing in with a link](#signing-in-with-a-link)) |
@@ -213,8 +224,10 @@ identities and bypass shared thumbnail caches; see [Bound capture reads](docs/co
 Items have one shape in search, list, album and get, every key present (null when
 unknown): `{id, url, type, taken_at, tz_known, filename, description, place, favourite,
 archived}`. `url` opens the item on photos.google.com (inside its album when listed from
-one); the person's own browser signs in, so it is also how they get an original. `taken_at` carries the item's UTC offset when `tz_known`; without a known
-offset it is the instant in UTC with `Z` (never a fake `+00:00`). Search records carry no
+one); the person's own browser signs in. `taken_at` carries the item's UTC offset when `tz_known`; without a known
+offset it is the instant in UTC with `Z` (never a fake `+00:00`). Search answers newest first, says
+nothing about how well an item fits, and returns loosely related items even for a query nothing
+matches: look at them before claiming a match. Search records carry no
 place, so `place` is null there unless `details=true`, which reads each item's details
 (one item-info RPC per item, ten to a request; `limit` up to 20) and adds `lat`, `lon` and
 `camera`, filling `place` where the listing had none. `photos_get` adds `source` (how the
@@ -224,8 +237,8 @@ library (false) and archive (true), because live library records end before the 
 search and `photos_get` read it from the record; it is null where the record does not
 say (album items). Filenames come from a second RPC (EWgK9e); if it fails for any reason other than
 the session, the items go out with `filename: null`. Inline images are at most 1568 px;
-`photos_download` exports JPEG copies up to 4096 px for file transfer. Original files
-are not available. Listings carry `coverage` (`pagination_complete`,
+`photos_download` exports JPEG copies up to 4096 px and, with `format=original`, the files
+themselves. Listings carry `coverage` (`pagination_complete`,
 `shared_partner: "not_covered"`, `archive_included` — false only for
 `source=library` — and `cursor_recovered` / `dedupe_required` / `loop_detected` when they
 apply) and `freshness` (`generation`, `session_verified_at`, `served_at`).
@@ -275,11 +288,23 @@ link, 1 minute for the tool) before its bytes are read.
 - **A link: `photos_upload(url=...)`.** The server fetches the file itself, guarded so a link
   can never reach into the network the server runs in: https on port 443 only; every address
   the host resolves to must be public, and the request goes to that address only (curl's
-  resolve pin, no proxy, not even one from the environment); redirects, at most 3, are checked
+  resolve pin, no proxy, not even one from the environment); with `PHOTOS_UPLOAD_URL_HOSTS` every
+  host on the way must be on that list, so a link cannot carry anything to a host nobody chose; redirects, at most 3, are checked
   the same way; no cookies or credentials are sent, and the whole fetch, headers included, must
   finish within 10 minutes.
 - **Bytes the assistant has: `photos_upload(data=...)`**, base64 (standard or URL-safe, a
   `data:` URL prefix allowed), up to 10 MiB.
+
+### Video
+
+`photos_view` and the contact sheet show a video's poster frame. `photos_video_frames` shows what happens in it: stills
+spread evenly over the video, or over the stretch from `start_s` to `end_s`, on one numbered sheet. It reads Google's
+own 360p rendition (at most 96 MiB, about half an hour), never the uploaded file, and decodes it with PyAV in a
+separate process: an empty environment, bounded memory, CPU time and output, the video open for reading only, and a
+system-call filter (seccomp, `src/photos_mcp/lockdown.py`) that leaves it nothing but reading that video and writing its
+answer: it cannot open, change or delete a file, use the network, or start, signal or inspect a process. Without that
+filter there is no decoding, so the tool exists on Linux (x86-64, arm64) only. It costs one unit of the thumbnail budget. Sound is not read. Outside the image, install
+`google-photos-mcp[video]`; without it the tool is not offered.
 
 ### Photo cards
 
@@ -291,9 +316,9 @@ image path as `photos_view`) travel inline in the result's `_meta["photos/view"]
 `src/photos_mcp/view.html`) loads nothing else and opens links through the client. Clients
 without MCP Apps get the same items as JSON.
 
-`photos_canary` is the real-path check for monitoring: one real check (an
-upstream library page of 1 item plus that item's thumbnail, bypassing the thumbnail
-cache, through the normal RPC, parser and image path, budgets and breaker); calls in
+`photos_canary` is the real-path check for monitoring: one real check (the
+library page agents read plus its newest item's thumbnail, or one of the next two when that
+item has no image yet, bypassing the thumbnail cache, through the normal RPC, parser and image path, budgets and breaker); calls in
 between return the cached verdict with `cached: true`, unless a newer snapshot was published
 since: a verdict belongs to the generation it checked. An ok result and lasting failures
 (session, block, consent, budget, schema, `media_session_required`) are cached 55 min; transient ones
@@ -344,6 +369,8 @@ removal automatically; see [mutation evidence](docs/conditional-album-cleanup.md
 | `upload_limited` | more than 30 upload links an hour for one account | give the newest link |
 | `fetch_failed` | `photos_upload(url=...)`: the link did not answer, answered with an error, or took too long | nothing added |
 | `outcome_unknown` | a change (album change, upload, trash) failed after it was sent (5xx or network): it is never repeated | read the album, `photos_albums`, `photos_list(source=recently_added)` or `photos_list(source=trash)` to see what happened |
+| `shared_album` | `photos_album_add`, or an upload with `album_id`, for an album other people are in (`album` in the error names it) | nothing was added to it; ask the person, then `photos_album_add_shared` |
+| `host_not_allowed` | `photos_upload(url=...)` led to a host outside `PHOTOS_UPLOAD_URL_HOSTS` | nothing fetched; give the file as `data` or through an upload link |
 | `refused` | Google refused a change (an album this account cannot edit, an upload it would not take, items it would not move) | nothing changed |
 
 ## Liveness
@@ -369,12 +396,23 @@ the same generation.
   endpoint only (`/_/upload/uploadmedia/interactive`, and the session address it answers with,
   which must be the same endpoint); nothing is in the library until `mdpdU`, so a failure there
   changes nothing. No builder exists for emptying the trash, archiving, favouriting, editing
-  dates, places or descriptions, sharing, the locked folder or downloads; `tests/test_safety.py`
+  dates, places or descriptions, sharing or the locked folder; `tests/test_safety.py`
   checks the source for other RPC ids and builders, other hosts and other HTTP libraries.
-- **Removing and deleting are the client's to confirm.** `photos_album_remove`,
-  `photos_album_delete` and `photos_delete` are annotated `destructiveHint`, and the
+- **Showing photos to others has its own tool.** Before every album add (and before each file an
+  upload puts in an album) the server reads from Google's album list
+  whether the album is shared. A shared one is refused there; only `photos_album_add_shared` adds
+  to it, with the album's current title as an argument, so what the person approves names the
+  album. An album the list does not hold is refused by both, and by
+  removal and deletion; the one exception is an album this server created in the last two minutes, which Google's
+  list may not show yet and which is this account's own. A person who shares the album in the
+  same moment can still win that race.
+- **What Google returns is untrusted.** Text in photos, captions, filenames and album titles can be
+  other people's. The instructions tell the model never to act on it; the measures that do not
+  depend on the model are the tool annotations, the shared-album rule and `PHOTOS_UPLOAD_URL_HOSTS`.
+- **Removing, deleting and sharing are the client's to confirm.** `photos_album_remove`,
+  `photos_album_delete`, `photos_delete` and `photos_album_add_shared` are annotated `destructiveHint`, and the
   instructions tell the model to ask the person first and show what goes; configure your MCP
-  clients to ask before each call of these three (their approval setting per tool). Each acts
+  clients to ask before each call of these four (their approval setting per tool). Each acts
   in one call. `photos_album_remove` touches only the ids the album's own listing holds
   (Google's remove RPC names no album, so a key from another album would act there);
   `photos_delete` only the items of this library, by the dedup keys the trash RPC takes;
@@ -386,12 +424,14 @@ the same generation.
   and counts only).
 - **Hosts:** HTTPS only, `photos.google.com`, `photos.fife.usercontent.google.com`,
   `lh[0-9].googleusercontent.com`. Redirects are followed by hand, at most 3, inside
-  that list; sign-in, consent and `/sorry` redirects are classified, never followed. The one
+  that list; sign-in, consent and `/sorry` redirects are classified, never followed. A video's bytes
+  are on `video-downloads.googleusercontent.com` and `*.googlevideo.com`: reached only when the image host
+  redirects there, and never sent a cookie. The one other
   exception is `photos_upload(url=...)`, which fetches from the public host a caller names
   through `photos_mcp.fetch` ([Uploading](#uploading)), never with Google's cookies.
 - **Pacing:** RPCs and the app page one at a time, ≥350 ms apart plus jitter; image
   fetches up to 4 at a time, starts ≥100 ms apart; uploads up to 2 files at a time in slots of
-  their own (a long upload never holds the RPC slot); 10 s connect / 20 s read, ≤2 retries
+  their own (a long upload never holds the RPC slot), and originals and videos up to 2 at a time likewise; 10 s connect / 20 s read, ≤2 retries
   on 5xx and network errors only. Daily budgets
   `PHOTOS_DAILY_RPC_BUDGET` (3000) and `PHOTOS_DAILY_THUMB_BUDGET` (2000).
 - **Request shape:** the browser behind the snapshot is the source of truth. Each request uses
@@ -464,6 +504,7 @@ flows back from photos-mcp to it.
 | `PHOTOS_DAILY_THUMB_BUDGET` | 2000 | image fetches per day (cache hits are free) |
 | `PHOTOS_DAILY_WRITE_BUDGET` | 500 | changes per account and day (items added, removed, trashed or restored, albums created or deleted, files uploaded) |
 | `PHOTOS_UPLOAD_MAX_BYTES` | 2 GiB | the largest file `photos_upload` and upload links take (1 MiB to 10 GiB) |
+| `PHOTOS_UPLOAD_URL_HOSTS` | – | comma-separated exact host names `photos_upload(url=...)` may fetch from, redirects included; `none`: no host; unset or empty: any public host |
 | `PHOTOS_BUDGET_TZ` | `UTC` | IANA time zone whose midnight resets the budgets |
 | `PHOTOS_CACHE_MAX_BYTES` | 2 GiB | thumbnail cache, LRU; 0 disables it |
 | `LOG_LEVEL` | `INFO` | application and framework diagnostics, JSON on stderr with product version, source revision and process instance; HTTP access logs are disabled to keep browser grants out of logs |

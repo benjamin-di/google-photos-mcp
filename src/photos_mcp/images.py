@@ -98,9 +98,9 @@ TILE_MAX = 256
 GAP = 6
 
 
-def tile_size(count: int) -> int:
+def tile_size(count: int, tile_max: int = TILE_MAX) -> int:
     cols, _ = grid_shape(count)
-    return min(TILE_MAX, (MAX_PX - GAP * (cols + 1)) // cols)
+    return min(tile_max, (MAX_PX - GAP * (cols + 1)) // cols)
 
 
 def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -110,32 +110,42 @@ def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         return ImageFont.load_default()
 
 
-def contact_sheet(tiles: Sequence[Tile]) -> tuple[bytes, int, int]:
-    """One JPEG grid (≤ 1568 px each way): numbered tiles, a play badge on videos."""
+def shape_of(jpeg: bytes) -> tuple[int, int]:
+    with Image.open(BytesIO(jpeg), formats=("JPEG",)) as image:
+        return image.size
+
+
+def contact_sheet(
+    tiles: Sequence[Tile], tile_max: int = TILE_MAX, shape: tuple[int, int] = (1, 1)
+) -> tuple[bytes, int, int]:
+    """One JPEG grid (≤ 1568 px each way): numbered tiles, a play badge on videos. ``shape`` is the tiles' width to
+    height; the default square takes pictures of any shape."""
     if not tiles:
         raise ValueError("no tiles")
     cols, rows = grid_shape(len(tiles))
-    size = tile_size(len(tiles))
-    width = cols * size + GAP * (cols + 1)
-    height = rows * size + GAP * (rows + 1)
+    size = tile_size(len(tiles), tile_max)
+    longest = max(shape)
+    wide, high = (max(1, round(size * side / longest)) for side in shape)
+    width = cols * wide + GAP * (cols + 1)
+    height = rows * high + GAP * (rows + 1)
     sheet = Image.new("RGB", (width, height), (24, 24, 24))
     draw = ImageDraw.Draw(sheet)
     font = _font(max(14, size // 8))
     for index, tile in enumerate(tiles):
         col, row = index % cols, index // cols
-        x0, y0 = GAP + col * (size + GAP), GAP + row * (size + GAP)
-        draw.rectangle((x0, y0, x0 + size - 1, y0 + size - 1), fill=(48, 48, 48))
+        x0, y0 = GAP + col * (wide + GAP), GAP + row * (high + GAP)
+        draw.rectangle((x0, y0, x0 + wide - 1, y0 + high - 1), fill=(48, 48, 48))
         if tile.jpeg is not None:
             with _DECODE_LOCK, warnings.catch_warnings():
                 warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with Image.open(BytesIO(tile.jpeg)) as thumb:
-                    thumb.draft("RGB", (size, size))
+                with Image.open(BytesIO(tile.jpeg), formats=("JPEG",)) as thumb:
+                    thumb.draft("RGB", (wide, high))
                     picture = thumb.convert("RGB")
-            picture.thumbnail((size, size), Image.Resampling.LANCZOS)
-            sheet.paste(picture, (x0 + (size - picture.width) // 2, y0 + (size - picture.height) // 2))
+            picture.thumbnail((wide, high), Image.Resampling.LANCZOS)
+            sheet.paste(picture, (x0 + (wide - picture.width) // 2, y0 + (high - picture.height) // 2))
         else:
-            draw.line((x0 + 8, y0 + 8, x0 + size - 9, y0 + size - 9), fill=(110, 110, 110), width=3)
-            draw.line((x0 + 8, y0 + size - 9, x0 + size - 9, y0 + 8), fill=(110, 110, 110), width=3)
+            draw.line((x0 + 8, y0 + 8, x0 + wide - 9, y0 + high - 9), fill=(110, 110, 110), width=3)
+            draw.line((x0 + 8, y0 + high - 9, x0 + wide - 9, y0 + 8), fill=(110, 110, 110), width=3)
         label = str(tile.number)
         box = draw.textbbox((0, 0), label, font=font)
         pad = 4
@@ -143,7 +153,7 @@ def contact_sheet(tiles: Sequence[Tile]) -> tuple[bytes, int, int]:
         draw.text((x0 + pad - box[0], y0 + pad - box[1]), label, font=font, fill=(255, 255, 255))
         if tile.is_video:
             r = max(10, size // 10)
-            cx, cy = x0 + size - r - 6, y0 + size - r - 6
+            cx, cy = x0 + wide - r - 6, y0 + high - r - 6
             draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(0, 0, 0))
             draw.polygon(
                 [(cx - r // 3, cy - r // 2), (cx - r // 3, cy + r // 2), (cx + r // 2, cy)], fill=(255, 255, 255)
