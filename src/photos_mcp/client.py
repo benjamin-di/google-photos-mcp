@@ -324,7 +324,7 @@ class PhotosService:
         self._names: OrderedDict[str, rpc.BatchInfo] = OrderedDict()
         self._album_auth: dict[str, str | None] = {}
         self._extras: dict[str, Any] = {}  # per scope: the latest page's extra (album title/count)
-        self._album_shared: dict[str, bool] = {}
+        self._album_shared: dict[str, bool | None] = {}  # None: listed, but it cannot be told
         self._created_albums: dict[str, float] = {}  # albums this server made, until the list surely holds them
         self._canary_lock = threading.Lock()
         # (checked_at, generation checked, ok, code)
@@ -617,7 +617,7 @@ class PhotosService:
                         "url": ALBUM_URL.format(a.album_key),
                         "title": a.title,
                         "count": a.item_count,
-                        "shared": a.is_shared,
+                        "shared": "unknown" if a.is_shared is None else a.is_shared,
                     }
                 )
                 for a in albums
@@ -726,8 +726,8 @@ class PhotosService:
     def _known_sharing(album: dict[str, Any]) -> None:
         if album["shared"] is None:
             raise invalid(
-                "this album is not in the account's album list, so whether other people see it cannot be told: "
-                "change it in the Google Photos app"
+                "whether other people see this album cannot be told (the account's album list does not hold it, or "
+                "describes its sharing in an unfamiliar way): change it in the Google Photos app"
             )
 
     def album_remove(self, album_id: str, ids: list[str]) -> dict[str, Any]:
@@ -969,8 +969,8 @@ class PhotosService:
 
     def _sharing(self, key: str) -> bool | None:
         """Whether other people see an album, as the albums list says now (an album page does not tell: live, private
-        albums have members and an auth key too). None when the list does not hold it: never taken as private, except
-        for an album this server made moments ago."""
+        albums have members and an auth key too). None when the list does not hold it or words it unfamiliarly: never
+        taken as private, except for an album this server made moments ago that is not listed yet."""
         token: str | None = None
         for _ in range(ALBUM_SCAN_PAGES):
             albums, token = rpc.parse_albums_page(
@@ -982,6 +982,8 @@ class PhotosService:
                     self._album_auth.setdefault(album.album_key, album.auth_key)
                     self._created_albums.pop(album.album_key, None)  # listed now: its absence later means something
                 if any(album.album_key == key for album in albums):
+                    if self._album_shared[key] is None:
+                        log.warning("albums: Google describes the sharing of a listed album in an unfamiliar way")
                     return self._album_shared[key]
             if not token:
                 break

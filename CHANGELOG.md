@@ -3,6 +3,27 @@
 All notable changes are recorded here. This project follows
 Semantic Versioning.
 
+## [1.1.0] - 2026-12-23
+
+### Security
+
+- Refuse to add to, remove from or delete an album when Google's album list describes its sharing in an unfamiliar way. Until now anything but the known mark of a shared album counted as private, so a change at Google would have let photos into shared albums unasked. `photos_albums` shows such an album as `shared: "unknown"`.
+
+### Added
+
+- Resume an interrupted download of an uploaded file (`photos_download`, `format=original`, `original: true`) with `Range: bytes=N-`; answers carry `ETag` and `Accept-Ranges`. A link whose download began stays valid for 10 minutes after the last try, up to ten tries; once the whole file was handed over it serves only the rest of a download, never a new one.
+- Log how every download of an original ended: complete or why not, bytes sent and seconds taken.
+
+### Fixed
+
+- Stop giving up on slow clients that are still reading. Buffers on the way take megabytes at a time, so one minute without progress did not mean the client was gone; it is now five.
+- Say in the description of `photos_search` what really happens: loose matches are not marked, and nothing may be found.
+
+### Upgrade
+
+- Action required: a reverse proxy that filters request headers must pass `Range` and `If-Range` on `/downloads/` for resuming to work.
+- Rollback: compatible with 1.0.1.
+
 ## [1.0.1] - 2026-12-22
 
 _Security: updates four dependencies past published advisories._

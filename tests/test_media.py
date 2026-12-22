@@ -95,7 +95,8 @@ def test_a_video_says_whether_it_is_the_uploaded_file(links, service, transport,
         assert client.get(path_of(entry)).content == b"v" * 5000
 
 
-def test_a_broken_original_may_be_tried_three_times(links, service, transport):
+def test_a_broken_original_may_be_tried_a_few_times(links, service, transport, monkeypatch):
+    monkeypatch.setattr(downloads, "ORIGINAL_TRIES", 3)
     key = use(transport, "photo", "a.jpg", 9)
     good = transport.media[PHOTO_FILE] = ("image/jpeg", b"123456789")
     first, second = (links.create(service, [key], 2048, "original")["items"][0] for _ in range(2))
@@ -351,7 +352,7 @@ def test_many_downloads_at_once_neither_fill_the_disk_nor_starve_the_tools(links
 
     asyncio.run(scenario())
     assert sorted(links.tries.values()) == [1] * downloads.ACCOUNT_RUNNING or not links.running
-    assert len(links.links) == len(made) - downloads.ACCOUNT_RUNNING
+    assert sum(not c.handed for c in links.links.values()) == len(made) - downloads.ACCOUNT_RUNNING
 
 
 def test_a_revoked_account_gets_no_further_request_not_even_the_next_redirect(tmp_path, clock, monkeypatch):
@@ -389,6 +390,177 @@ def test_a_client_that_takes_nothing_is_given_up(tmp_path, monkeypatch):
         received(sock, b"\r\n\r\n")
         wait_for(lambda: finished, 5)
     assert finished == [False]
+
+
+def test_a_slow_client_that_keeps_reading_is_not_given_up():
+    """Buffers on the way (the kernel's here, a proxy's and a tunnel's elsewhere) take megabytes at a time, so to a
+    client at 0.3 Mbit/s nothing may go out for minutes though it reads all the time."""
+    slowest, buffered = 0.3e6 / 8, 8 * 1024**2
+    assert buffered / slowest <= downloads.STALL
+
+
+def original_link(links, service, transport, data=HEIC):
+    key = use(transport, "photo", "a.heic", len(data))
+    transport.media[PHOTO_FILE] = ("image/heif", data)
+    return links.create(service, [key], 2048, "original")["items"][0]
+
+
+def test_an_interrupted_original_resumes_where_it_broke_off(links, service, transport, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    entry = original_link(links, service, transport)
+    real = service.stream_media
+
+    def breaks(source, on_head, sink, stopped):
+        on_head(HttpResponse(200, {"content-type": "image/heif", "content-length": str(len(HEIC))}, b""))
+        sink(HEIC[:70_000])
+        raise PhotosError("upstream_error")
+
+    monkeypatch.setattr(service, "stream_media", breaks)
+    with TestClient(links.app()) as client:
+        head = client.head(path_of(entry)).headers
+        assert head["accept-ranges"] == "bytes" and re.fullmatch(r'"[0-9a-f]{32}"', head["etag"])
+        assert client.get(path_of(entry)).content == HEIC[:70_000]
+        ours = " ".join(r.getMessage() for r in caplog.records if r.name.startswith("photos_mcp"))
+        assert "ended early: Google's side broke (from byte 0, sent 70000 of 200012 bytes" in ours
+        assert path_of(entry)[1:] not in ours
+        monkeypatch.setattr(service, "stream_media", real)
+        for wrong in ('"other"', "Wed, 21 Oct 2026 07:28:00 GMT"):  # another file: from the start, and it is complete
+            link = original_link(links, service, transport)
+            got = client.get(path_of(link), headers={"range": "bytes=70000-", "if-range": wrong})
+            assert got.status_code == 200 and got.content == HEIC
+        got = client.get(path_of(entry), headers={"range": "bytes=70000-", "if-range": head["etag"]})
+        assert got.status_code == 206 and got.content == HEIC[70_000:] and got.headers["etag"] == head["etag"]
+        assert got.headers["content-range"] == f"bytes 70000-{len(HEIC) - 1}/{len(HEIC)}"
+        assert got.headers["content-length"] == str(len(HEIC) - 70_000)
+        assert client.get(path_of(entry)).status_code == 404  # now it is complete
+
+
+def test_what_was_lost_after_the_server_handed_all_over_can_still_be_fetched(links, service, transport, clock):
+    """The last megabytes wait in buffers on the way when the server is done: a client cut off then lacks them, and
+    the server cannot know. Only a rest is served: no new download, and not for longer than before."""
+    entry = original_link(links, service, transport)
+    with TestClient(links.app()) as client:
+        assert client.get(path_of(entry)).content == HEIC
+        assert client.get(path_of(entry)).status_code == client.head(path_of(entry)).status_code == 404
+        assert client.get(path_of(entry), headers={"range": "bytes=0-"}).status_code == 404
+        rest = client.get(path_of(entry), headers={"range": "bytes=150000-"})
+        assert rest.status_code == 206 and rest.content == HEIC[150_000:]
+        assert client.get(path_of(entry), headers={"range": "bytes=9-", "if-range": '"other"'}).status_code == 404
+        clock.now += downloads.TTL + 1
+        assert client.get(path_of(entry), headers={"range": "bytes=150000-"}).status_code == 404
+
+
+def test_links_already_used_leave_room_for_new_ones(links, service, transport, monkeypatch):
+    monkeypatch.setattr(downloads, "ACCOUNT_LINKS", 1)
+    monkeypatch.setattr(downloads, "MAX_LINKS", 1)
+    with TestClient(links.app()) as client:
+        for _ in range(3):
+            assert client.get(path_of(original_link(links, service, transport))).content == HEIC
+
+
+@pytest.mark.parametrize(
+    "asked", ["bytes=0-", "bytes=0-1", "bytes=5-9", "bytes=-5", "bytes=1-,3-", "items=5-", "x", "bytes=300000-250000"]
+)
+def test_only_resuming_is_answered_in_part(links, service, transport, asked):
+    entry = original_link(links, service, transport)
+    with TestClient(links.app()) as client:
+        got = client.get(path_of(entry), headers={"range": asked})
+        assert got.status_code == 200 and got.content == HEIC
+
+
+def test_two_range_or_if_range_headers_are_not_answered_in_part(links, service, transport):
+    with TestClient(links.app()) as client:
+        for twice in ([("range", "bytes=50-"), ("range", "bytes=10-20")], None):
+            entry = original_link(links, service, transport)
+            etag = client.head(path_of(entry)).headers["etag"]
+            sent = twice or [("range", "bytes=50-"), ("if-range", etag), ("if-range", '"other"')]
+            got = client.get(path_of(entry), headers=sent)
+            assert got.status_code == 200 and got.content == HEIC
+
+
+def test_an_empty_original_is_an_answer_too_and_uses_the_link_up(links, service, transport):
+    entry = original_link(links, service, transport, b"")
+    with TestClient(links.app()) as client:
+        got = client.get(path_of(entry))
+        assert got.status_code == 200 and got.content == b""
+        assert client.get(path_of(entry)).status_code == 404
+
+
+def test_a_large_file_over_a_slow_route_has_tries_enough():
+    """At 0.4 Mbit/s one try of DELIVERY_DEADLINE carries about 90 MB."""
+    assert downloads.ORIGINAL_TRIES * downloads.DELIVERY_DEADLINE * 0.4e6 / 8 >= 800e6
+
+
+def test_a_resume_past_the_end_costs_nothing(links, service, transport):
+    entry = original_link(links, service, transport)
+    asked = len(transport.media_gets)
+    with TestClient(links.app()) as client:
+        for start in (len(HEIC), len(HEIC) + 1):
+            got = client.get(path_of(entry), headers={"range": f"bytes={start}-"})
+            assert got.status_code == 416 and got.headers["content-range"] == f"bytes */{len(HEIC)}"
+        assert len(transport.media_gets) == asked and not links.tries
+        assert client.get(path_of(entry)).content == HEIC
+
+
+def test_googles_rendition_of_a_video_is_never_pieced_together(links, service, transport):
+    """Google may make it anew between two requests: the same length would not mean the same bytes."""
+    key = use(transport, "video", "clip.MOV", 4000)
+    transport.media[VIDEO_BASE + "=dv"] = ("video/mp4", b"v" * 5000)
+    entry = links.create(service, [key], 2048, "original")["items"][0]
+    with TestClient(links.app()) as client:
+        head = client.head(path_of(entry)).headers
+        assert "etag" not in head and "accept-ranges" not in head
+        got = client.get(path_of(entry), headers={"range": "bytes=100-"})
+        assert got.status_code == 200 and len(got.content) == 5000
+
+
+def test_a_download_that_began_can_be_resumed_after_the_link_would_have_expired(
+    links, service, transport, clock, monkeypatch
+):
+    entry, untouched = (original_link(links, service, transport) for _ in range(2))
+    real = service.stream_media
+
+    def slow_then_broken(source, on_head, sink, stopped):
+        on_head(HttpResponse(200, {"content-type": "image/heif", "content-length": str(len(HEIC))}, b""))
+        sink(HEIC[:10])
+        clock.now += downloads.TTL + 60
+        raise PhotosError("upstream_error")
+
+    monkeypatch.setattr(service, "stream_media", slow_then_broken)
+    with TestClient(links.app()) as client:
+        assert client.get(path_of(entry)).content == HEIC[:10]
+        monkeypatch.setattr(service, "stream_media", real)
+        assert client.get(path_of(untouched)).status_code == 404
+        clock.now += downloads.TTL - 60
+        got = client.get(path_of(entry), headers={"range": "bytes=10-"})
+        assert got.status_code == 206 and got.content == HEIC[10:]
+
+
+def test_a_download_that_never_sent_a_byte_keeps_its_expiry(links, service, transport, clock, monkeypatch):
+    entry = original_link(links, service, transport)
+
+    def fails(source, on_head, sink, stopped):
+        clock.now += downloads.TTL - 1
+        raise PhotosError("upstream_error")
+
+    monkeypatch.setattr(service, "stream_media", fails)
+    with TestClient(links.app()) as client:
+        assert client.get(path_of(entry)).status_code == 503
+        clock.now += 2
+        assert client.get(path_of(entry)).status_code == 404
+
+
+def test_a_client_that_reconnects_before_its_old_connection_ended_is_told_to_wait(links, service, transport, clock):
+    """Also past the first expiry: a 404 would end a download that only has to try again."""
+    entry = original_link(links, service, transport)
+    token = path_of(entry)[1:]
+    links.running.add(token)
+    clock.now += downloads.TTL + 1
+    with TestClient(links.app()) as client:
+        got = client.get(path_of(entry), headers={"range": "bytes=10-"})
+        assert got.status_code == 503 and got.headers["retry-after"]
+        links.running.clear()
+        assert client.get(path_of(entry)).status_code == 404
 
 
 def test_a_spool_is_read_while_it_grows_and_holds_no_file_name(tmp_path):

@@ -26,6 +26,13 @@ def record(k: str) -> list:
     return [k, ["https://photos.fife.usercontent.google.com/pw/FAKE", 100, 100], 1_700_000_000_000, "d", 0, 0]
 
 
+def listed(title: str, *, shared: bool) -> list:
+    """An album's metadata in the albums list, as recorded: a shared album's is longer and flagged."""
+    if shared:
+        return [None, title, [], 1, True, "AUTH", [], [], "x", None, "y"]
+    return [None, title, [], 1, None, None, []]
+
+
 class Albums(FakeTransport):
     """Two albums Google keeps: a private one and a shared one, pages of 3 items."""
 
@@ -37,6 +44,7 @@ class Albums(FakeTransport):
         self.fail_write: PhotosError | None = None
         self.album_lists = 0
         self.shared, self.unlisted = {SHARED}, set()
+        self.odd: dict[str, list] = {}  # an album's metadata in a shape Google does not use today
 
     def rpc(self, payloads_):
         from photos_mcp.transport import RpcResult
@@ -50,7 +58,7 @@ class Albums(FakeTransport):
                     [
                         k,
                         ["https://lh3.googleusercontent.com/FAKE"],
-                        {"72930366": [None, t, [], 1, k in self.shared, "AUTH"]},
+                        {"72930366": self.odd.get(k) or listed(t, shared=k in self.shared)},
                     ]
                     for k, t in self.titles.items()
                     if k not in self.unlisted
@@ -167,6 +175,37 @@ def test_an_album_shared_since_it_was_last_seen_is_noticed(svc, google):
     with pytest.raises(PhotosError) as caught:
         svc.album_delete(ALBUM)
     assert caught.value.code == "invalid_argument" and google.writes == []
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        [None, "Family", [], 1, 1, "AUTH", [], [], "x", None, "y"],  # another kind of flag
+        [None, "Family", [], 1, None, "AUTH", [], [], "x", None, "y"],  # the flag moved away
+        [None, "Family", [], 1, None, "AUTH", []],
+        [None, "Family", [], 1, None, None, [], ["member"]],
+        [None, "Family", [], 1, {"8": True}],
+        [None, "Family", [], 1],
+        [None, "Family", [], 1, 0, None, []],  # a number, though Python calls 0 equal to False
+        [None, "Family", [], 1, 0.0, None, []],
+    ],
+)
+def test_an_album_whose_sharing_google_words_differently_is_never_taken_as_private(svc, google, caplog, meta):
+    """Only what a private album looks like today counts as private; the rest is unknown and left alone."""
+    google.odd[SHARED] = meta
+    for change in (
+        lambda: svc.album_add(SHARED, [key(8)]),
+        lambda: svc.album_add_shared(SHARED, "Family", [key(8)]),
+        lambda: svc.album_delete(SHARED),
+        lambda: svc.album_remove(SHARED, [key(9)]),
+        lambda: svc.private_album(SHARED),
+    ):
+        with pytest.raises(PhotosError) as caught:
+            change()
+        assert caught.value.code == "invalid_argument" and "cannot be told" in str(caught.value.payload())
+    assert google.writes == [] and "sharing" in caplog.text and "Family" not in caplog.text
+    shown = {album["title"]: album.get("shared") for album in svc.albums()["albums"]}
+    assert shown == {"Trip": None, "Family": "unknown"}
 
 
 def test_a_shared_album_that_left_the_list_gets_no_removal_meant_for_a_private_one(svc, google):

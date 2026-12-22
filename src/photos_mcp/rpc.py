@@ -216,8 +216,24 @@ class RawAlbum:
     title: str | None
     item_count: int | None
     cover_thumbnail_url: str | None
-    is_shared: bool
+    is_shared: bool | None  # None: Google words it in a way this code does not know
     auth_key: str | None
+
+
+# A private album's metadata, as recorded: nothing where a shared one has its flag and key, and nothing after this many
+# fields (a shared one has 11).
+PRIVATE_ALBUM_FIELDS = 7
+
+
+def _is_shared(meta: Any) -> bool | None:
+    """Whether other people see an album. Only what a private album looks like today counts as private: were the flag
+    to move or change, every shared album would otherwise pass for one."""
+    flag = field(meta, 4)
+    if flag is True:
+        return True
+    plain = isinstance(meta, list) and len(meta) == PRIVATE_ALBUM_FIELDS and not isinstance(meta[-1], dict)
+    # By identity: 0 == False, and a number would be a new kind of flag.
+    return False if plain and (flag is None or flag is False) and field(meta, 5) is None else None
 
 
 def parse_album_record(raw: Any) -> RawAlbum | None:
@@ -231,7 +247,7 @@ def parse_album_record(raw: Any) -> RawAlbum | None:
         title=_str(field(meta, 1)),
         item_count=_int(field(meta, 3)),
         cover_thumbnail_url=_str(path(raw, 1, 0)),
-        is_shared=field(meta, 4) is True,
+        is_shared=_is_shared(meta),
         auth_key=_str(field(meta, 5)),
     )
 

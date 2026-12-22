@@ -535,9 +535,9 @@ def create_server(
         details: Details = False,
     ) -> dict[str, Any]:
         """Search the library with Google Photos' own search (people, places, things, text
-        in images, dates; archived items included), newest first. Weak matches are not marked, and a query
-        nothing fits still returns items: look before you claim a match. Returns items {id, url, type, taken_at,
-        tz_known, filename, description, place, favourite, archived}, next_cursor, coverage
+        in images, dates; archived items included), newest first. Weak matches are not marked ("zebra"
+        may return a tiger), and nothing may be found: look before you claim a match. Returns items {id, url, type,
+        taken_at, tz_known, filename, description, place, favourite, archived}, next_cursor, coverage
         and freshness. place is null here (Google's search response has none) unless
         details=true, which also adds lat, lon and camera."""
         return await call(PhotosService.search, query, limit, cursor, media, details)
@@ -619,7 +619,8 @@ def create_server(
             format=original: the uploaded file of a photo or video, with its metadata (usually the place it was
             taken: ask before passing it to others); original:false marks Google's full-size MP4 of a video.
             Returns items {id, url, filename, expires_at, mime_type, size_bytes, original}, for jpeg also width, height.
-            One download per link, valid 10 minutes; HEAD does not consume it. Pass links straight to the importing
+            One download per link, valid 10 minutes; HEAD does not consume it, and an original that broke off may be
+            fetched again. Pass links straight to the importing
             tool, without opening them first. Conditional capture (jpeg only) uses expected_connection from the
             original album listing, validates provider item identity and retains JPEG bytes under that binding
             without shared thumbnail-cache reads or writes. A later link fetch serves those retained bytes, not

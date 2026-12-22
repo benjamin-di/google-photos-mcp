@@ -146,11 +146,15 @@ MCP client (stdio, or HTTP + bearer) ◀──▶ photos-mcp ─┘   state dir:
     place it was taken**; the tool says so, so that it is not passed on to others unasked. Making the link asks
     Google for the file's type and size; the file itself is fetched when the link is opened, through an anonymous
     file under the state directory's `uploads/`. Each costs one unit of the thumbnail budget. Handing over the whole
-    file uses the link up; a broken download may be tried again, three times in all. A file whose size is no longer
+    file uses the link up; a broken download may be tried again, ten times in all, for 10 minutes after the last try
+    that sent something. The uploaded file (`original: true`) can be resumed where it broke off: the answer carries an
+    `ETag`, and `Range: bytes=N-` gets the rest (a proxy must pass `Range` and `If-Range` on), also for 10 minutes after
+    all of it was handed over, because its end may have been lost on the way. Google's own MP4 of a
+    video starts over, because Google may make it anew. A file whose size is no longer
     the promised one is refused, and disconnecting the account ends a running download (within 25 seconds when Google
     has not answered yet).
-    At most 4 run at once (2 for one account; others hear 503 and may retry), and a client that takes nothing for a
-    minute, or needs more than 30 for the whole file, is given up.
+    At most 4 run at once (2 for one account; others hear 503 and may retry), and a client that takes nothing for
+    5 minutes, or needs more than 30 for one try, is given up. The log says how every download of an original ended.
 - With [sign-in links](#signing-in-with-a-link), the login service keeps each person's browser
   profile, which stays signed in to their **whole Google account** (not only Photos), and
   their snapshot. Whoever runs the server can use both: tell people so before they connect.
@@ -193,7 +197,7 @@ argument, never pydantic's raw text.
 |---|---|---|
 | `photos_search` | `query` (≤200), `media` all\|photos\|videos, `details`, `limit` 1–50 (20), `cursor` | items + `next_cursor` |
 | `photos_list` | `source` library\|archive\|album\|favourites\|recently_added\|trash, `album_id` (iff album), `from_date`/`to_date` (library and archive), `media`, `details`, `limit`, `cursor`, optional `expected_connection` (album only) | items + `next_cursor` (Google pages of 100, sliced); with `source=album` also `album: {id, url, title, count}` |
-| `photos_albums` | `limit`, `cursor` | `{id, url, title, count}`, plus `shared: true` for shared albums |
+| `photos_albums` | `limit`, `cursor` | `{id, url, title, count}`, plus `shared: true` for shared albums, or `"unknown"` when Google's answer does not say it in a known way |
 | `photos_get` | `ids` ≤10 (one batchexecute for all) | the item shape plus `uploaded_at` (UTC), lat/lon, camera, original width/height, size, duration, albums, `source`, `original_quality` |
 | `photos_on_this_day` | `date` (today), `years` 1–20 (10), `per_year` 1–20 (6) | `{date, years: [{year, items, more}], years_checked}` |
 | `photos_album_create` | `title` (≤200), `ids` ≤50 | the new album `{id, url, title, count, shared}`, `added` |
@@ -226,7 +230,7 @@ unknown): `{id, url, type, taken_at, tz_known, filename, description, place, fav
 archived}`. `url` opens the item on photos.google.com (inside its album when listed from
 one); the person's own browser signs in. `taken_at` carries the item's UTC offset when `tz_known`; without a known
 offset it is the instant in UTC with `Z` (never a fake `+00:00`). Search answers newest first, says
-nothing about how well an item fits, and returns loosely related items even for a query nothing
+nothing about how well an item fits, and may return loosely related items for a query nothing
 matches: look at them before claiming a match. Search records carry no
 place, so `place` is null there unless `details=true`, which reads each item's details
 (one item-info RPC per item, ten to a request; `limit` up to 20) and adds `lat`, `lon` and
@@ -402,7 +406,8 @@ the same generation.
   upload puts in an album) the server reads from Google's album list
   whether the album is shared. A shared one is refused there; only `photos_album_add_shared` adds
   to it, with the album's current title as an argument, so what the person approves names the
-  album. An album the list does not hold is refused by both, and by
+  album. An album the list does not hold, or describes in a way this server
+  does not know (only what a private album looks like today counts as private), is refused by both, and by
   removal and deletion; the one exception is an album this server created in the last two minutes, which Google's
   list may not show yet and which is this account's own. A person who shares the album in the
   same moment can still win that race.
