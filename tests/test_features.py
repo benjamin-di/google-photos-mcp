@@ -245,6 +245,11 @@ def test_the_card_tool_and_its_page_are_registered(service):
     assert "<script src" not in html and "http://" not in html  # loads nothing from anywhere
     assert result.structured_content["kind"] == "photos"
     assert VIEW_META in (result.meta or {})
+    # Personal galleries keep thumbnails out of the ordinary model-visible blocks.
+    assert [block.type for block in result.content] == ["text"]
+    assert json.loads(result.content[0].text) == result.structured_content
+    assert "data:image/" not in result.content[0].text
+    assert result.meta[VIEW_META]["thumbs"]
 
 
 def test_on_this_day_and_filters_are_tools(service):

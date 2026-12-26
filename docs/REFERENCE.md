@@ -311,7 +311,13 @@ opens each photo in Google Photos. The thumbnails (320 px, from the same paced a
 image path as `photos_view`) travel inline in the result's `_meta["photos/view"]` as JPEG
 `data:` URLs, which the model is not sent; the card (`ui://photos/view.html`,
 `src/photos_mcp/view.html`) loads nothing else and opens links through the client. Clients
-without MCP Apps get the same items as JSON.
+without MCP Apps get the same items as JSON. For a numbered JPEG of the picks,
+request `photos_contact_sheet` with their IDs in selection order. That image
+is ordinary model-visible content.
+
+In the [isolated demo](../README.md#try-the-demo), `photos_show` also sends a
+numbered JPEG of the selected illustrations as ordinary content. Only bundled
+synthetic images use this automatic fallback. There are no account links.
 
 ### Monitoring and paging
 

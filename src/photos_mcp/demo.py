@@ -22,6 +22,33 @@ from .server import LOCAL, VIEW_HTML, VIEW_META, VIEW_URI, Limit, Pick
 # Row-major order in sunsets.jpg. IDs never become paths or URLs.
 DATES = ("08-31", "08-24", "08-19", "08-10", "07-31", "07-22", "07-09", "06-25", "06-08")
 DATES_BY_ID = {f"demo-{i:03}": f"2025-{day}T19:30:00" for i, day in enumerate(DATES, 1)}
+SUNSET_QUERIES = frozenset(
+    {
+        "sunset",
+        "sunsets",
+        "my sunset",
+        "my sunsets",
+        "sunset photo",
+        "sunset photos",
+        "my sunset photos",
+        "photos of sunset",
+        "photos of sunsets",
+        "sunset picture",
+        "sunset pictures",
+        "my sunset pictures",
+        "pictures of sunset",
+        "pictures of sunsets",
+        "sunset image",
+        "sunset images",
+        "my sunset images",
+        "images of sunset",
+        "images of sunsets",
+    }
+)
+UNSUPPORTED_QUERY_HINT = (
+    "This demo contains only nine synthetic sunsets and does not run general search. "
+    "Try query 'sunset', then inspect the results visually with photos_contact_sheet."
+)
 
 
 def _photos() -> dict[str, bytes]:
@@ -46,27 +73,40 @@ def _text(data: dict[str, Any]) -> mcp_types.TextContent:
     return mcp_types.TextContent(type="text", text=json.dumps(data))
 
 
+def _contact_sheet(photos: dict[str, bytes], ids: list[str]) -> tuple[bytes, int, int]:
+    return images.contact_sheet([images.Tile(i, photos[key]) for i, key in enumerate(ids, 1)])
+
+
+def _is_sunset_query(query: str) -> bool:
+    return " ".join(query.split()).casefold() in SUNSET_QUERIES
+
+
 def create_demo() -> FastMCP:
     photos = _photos()
     mcp = FastMCP(
         "photos-demo",
         version=__version__,
         mask_error_details=True,
-        instructions="This is a demo with nine synthetic sunsets. Search for sunset, compare the numbered "
-        "contact sheet, then call photos_show with your picks and short notes. Never imply these are personal photos.",
+        instructions="This is a demo with nine synthetic sunsets and no general search. Call photos_search with "
+        "'sunset' (or simple equivalents like 'sunset photos'), compare the numbered contact sheet with "
+        "photos_contact_sheet, then call photos_show with your picks and short notes. Never imply these are "
+        "personal photos.",
     )
 
     @mcp.tool(annotations=LOCAL)
     def photos_search(query: Annotated[str, Field(min_length=1, max_length=200)], limit: Limit = 20) -> dict[str, Any]:
-        """Search the sample set. Only 'sunset' and 'sunsets' match."""
-        ids = list(photos)[:limit] if query.strip().casefold() in {"sunset", "sunsets"} else []
-        return {"demo": True, "items": _labels(ids), "next_cursor": None}
+        """Search the sample set. Matches 'sunset', 'sunsets', and simple equivalents like 'sunset photos';
+        use photos_contact_sheet to inspect the images visually."""
+        if _is_sunset_query(query):
+            ids = list(photos)[:limit]
+            return {"demo": True, "items": _labels(ids), "next_cursor": None}
+        return {"demo": True, "items": [], "next_cursor": None, "hint": UNSUPPORTED_QUERY_HINT}
 
     @mcp.tool(annotations=LOCAL)
     def photos_contact_sheet(ids: Annotated[list[str], Field(min_length=1, max_length=9)]) -> ToolResult:
         """Compare the synthetic sunsets in a single numbered JPEG."""
         labels = _labels(ids)
-        sheet, width, height = images.contact_sheet([images.Tile(i, photos[key]) for i, key in enumerate(ids, 1)])
+        sheet, width, height = _contact_sheet(photos, ids)
         legend = [{"n": item["n"], "id": item["id"], "date": item["taken_at"][:10]} for item in labels]
         return ToolResult(
             content=[
@@ -102,12 +142,16 @@ def create_demo() -> FastMCP:
         title: Annotated[str | None, Field(max_length=80)] = None,
     ) -> ToolResult:
         """Present the chosen illustrations with captions. Demo cards have no account links."""
-        labels = _labels([item.id for item in items])
+        ids = [item.id for item in items]
+        labels = _labels(ids)
         for label, pick in zip(labels, items, strict=True):
             label["note"] = pick.note
+        structured = {"kind": "photos", "demo": True, "title": title or "Demo sunsets", "items": labels}
+        sheet, _, _ = _contact_sheet(photos, ids)
         thumbs = {p.id: "data:image/jpeg;base64," + base64.b64encode(photos[p.id]).decode("ascii") for p in items}
         return ToolResult(
-            structured_content={"kind": "photos", "demo": True, "title": title or "Demo sunsets", "items": labels},
+            content=[_text(structured), Image(data=sheet, format="jpeg").to_image_content()],
+            structured_content=structured,
             meta={VIEW_META: {"thumbs": thumbs}},
         )
 

@@ -66,6 +66,121 @@ def test_demo_stdio(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_demo_search_allowlist_and_hints_stdio(tmp_path):
+    async def run():
+        async with local(tmp_path, "--demo") as client:
+            for query in (
+                "sunset",
+                "sunsets",
+                "  SUNSET  ",
+                "sunset photos",
+                "  My\tSunset\nPhotos  ",
+                "photos of sunsets",
+                "sunset pictures",
+            ):
+                res = await client.call_tool("photos_search", {"query": query})
+                data = res.structured_content
+                assert data["demo"] is True
+                assert len(data["items"]) == 9
+                assert data["next_cursor"] is None
+                assert "hint" not in data
+
+            limited = (
+                await client.call_tool("photos_search", {"query": "sunset photos", "limit": 3})
+            ).structured_content
+            assert len(limited["items"]) == 3
+            assert "hint" not in limited
+
+            hints = set()
+            for query, forbidden in (
+                ("sunsets in Japan", "Japan"),
+                ("no sunsets", "no sunsets"),
+                ("sunsets without boats", "boats"),
+                ("lighthouse", "lighthouse"),
+                ("sun", "sun "),
+                ("sunset glow", "glow"),
+                ("   ", "   "),
+            ):
+                res = await client.call_tool("photos_search", {"query": query})
+                data = res.structured_content
+                assert data["demo"] is True
+                assert data["items"] == []
+                assert data["next_cursor"] is None
+                hint = data.get("hint")
+                assert isinstance(hint, str) and hint
+                assert "sunset" in hint.lower()
+                assert "photos_contact_sheet" in hint
+                assert forbidden not in hint
+                hints.add(hint)
+            assert len(hints) == 1
+
+            for bad_args in (
+                {"query": ""},
+                {"query": "sunset " + "x" * 200},
+                {"query": "sunset", "limit": 0},
+            ):
+                assert (await client.call_tool("photos_search", bad_args, raise_on_error=False)).is_error
+
+    asyncio.run(run())
+    assert not list(tmp_path.iterdir())
+
+
+def test_demo_show_fallback_content_stdio(tmp_path):
+    async def run():
+        async with local(tmp_path, "--demo") as client:
+            tools = {t.name: t for t in await client.list_tools()}
+            show_meta = tools["photos_show"].meta or {}
+            assert "ui://photos/view.html" in json.dumps(show_meta)
+
+            pick_ids = ["demo-004", "demo-009", "demo-002"]
+            picks = [
+                {"id": "demo-004", "note": "Fourth"},
+                {"id": "demo-009", "note": "Ninth"},
+                {"id": "demo-002", "note": "Second"},
+            ]
+            shown = await client.call_tool("photos_show", {"items": picks, "title": "Top three"})
+
+            structured = shown.structured_content
+            assert structured["kind"] == "photos"
+            assert structured["demo"] is True
+            assert structured["title"] == "Top three"
+            assert [item["id"] for item in structured["items"]] == pick_ids
+            assert [item["n"] for item in structured["items"]] == [1, 2, 3]
+            assert [item["note"] for item in structured["items"]] == ["Fourth", "Ninth", "Second"]
+            assert all("url" not in item for item in structured["items"])
+
+            thumbs = (shown.meta or {}).get("photos/view", {}).get("thumbs", {})
+            assert set(thumbs) == set(pick_ids)
+            assert all(value.startswith("data:image/jpeg;base64,") for value in thumbs.values())
+
+            assert len(shown.content) == 2
+            assert shown.content[0].type == "text"
+            assert json.loads(shown.content[0].text) == structured
+
+            assert shown.content[1].type == "image"
+            assert shown.content[1].mime_type == "image/jpeg"
+            fallback_jpeg = base64.b64decode(shown.content[1].data)
+            with Image.open(BytesIO(fallback_jpeg)) as img:
+                assert img.format == "JPEG"
+                assert img.size == (530, 530)
+
+            expected_sheet = await client.call_tool("photos_contact_sheet", {"ids": pick_ids})
+            assert shown.content[1].data == expected_sheet.content[1].data
+
+            reordered_sheet = await client.call_tool("photos_contact_sheet", {"ids": sorted(pick_ids)})
+            assert shown.content[1].data != reordered_sheet.content[1].data
+
+            for bad_items in (
+                [],
+                [{"id": "demo-004"}, {"id": "demo-004"}],
+                [{"id": f"demo-{i:03}"} for i in range(1, 10)] + [{"id": "demo-001"}],
+            ):
+                assert (await client.call_tool("photos_show", {"items": bad_items}, raise_on_error=False)).is_error
+
+    asyncio.run(run())
+    assert not list(tmp_path.iterdir())
+
+
 def test_read_only_stdio(tmp_path):
     async def run():
         async with local(tmp_path, "--transport", "stdio", "--read-only", PHOTOS_DAILY_WRITE_BUDGET="999") as client:

@@ -3,22 +3,39 @@
 <!-- mcp-name: io.github.benjamin-di/google-photos-mcp -->
 
 **Search your existing Google Photos library from Claude, Codex or another MCP client.**
-Ask your assistant to compare the pictures, explain its choices and show you a shortlist.
+Find pictures without picking them by hand first. Ask your assistant to compare
+the shots, explain its choices and show you a shortlist.
 
-> Find my sunset photos. Choose three that would look good together as a set of prints.
+> Find my sunset photos. Pick three for a set of prints, one with sailboats,
+> one with mountains and one with a lighthouse. Tell me why they work together.
 
 ![A contact sheet of nine sunsets and three gallery picks with notes about the sails, mountain ridges and lighthouse](https://raw.githubusercontent.com/benjamin-di/google-photos-mcp/main/docs/selection.jpg)
 
-*Real demo output with synthetic images and example picks. A vision model can
-inspect the contact sheet. Clients with MCP Apps can display the gallery.
-Other clients receive the selections and notes as JSON.*
-
-[Try the demo](#try-the-demo) · [Connect Google Photos](#quick-start) · [Client setup](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/CLIENTS.md) · [Privacy](#privacy) · [PyPI](https://pypi.org/project/google-photos-mcp/)
+*Real demo output using synthetic images and example picks.*
+[Watch the 12-second walkthrough](https://raw.githubusercontent.com/benjamin-di/google-photos-mcp/main/docs/demo.gif)
+· [Try it](#try-the-demo) · [Connect your library](#quick-start) · [Privacy](#privacy) · [PyPI](https://pypi.org/project/google-photos-mcp/)
 
 ## Try the demo
 
-**No Google account or browser needed.** With [uv](https://docs.astral.sh/uv/)
-installed, add this local stdio server to your MCP client.
+**No Google account or browser needed.** Install [uv](https://docs.astral.sh/uv/)
+and choose one command.
+
+**Claude Code** · Only in the current project
+
+```sh
+claude mcp add photos-demo --transport stdio --scope local -- uvx google-photos-mcp --demo
+```
+
+**Codex** · Personal configuration
+
+```sh
+codex mcp add photos-demo -- uvx google-photos-mcp --demo
+```
+
+<details>
+<summary>Other local clients using mcpServers</summary>
+
+Merge this entry into your private client configuration.
 
 ```json
 {
@@ -31,15 +48,23 @@ installed, add this local stdio server to your MCP client.
 }
 ```
 
-[Claude Code and Codex shortcuts](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/CLIENTS.md#try-the-demo)
+</details>
 
-Restart the client and ask it to **search for `sunset`, compare all nine on a
-contact sheet and show three picks with notes**. Try asking for one with a
-lighthouse and two without. Your assistant makes the choices.
+Restart your client, choose a vision-capable model and paste this prompt.
 
-The demo server uses only the bundled illustrations. It recognises `sunset` and
-`sunsets`, has no account links and never opens your session. Your client may
-send the samples and your prompt to its model. Remove `photos-demo` when done.
+> Use photos-demo to search for sunset photos. Compare all nine on a contact
+> sheet. Show me one with sailboats, one with mountains and one with a
+> lighthouse. Add a short note to each pick.
+
+**What to expect** · The demo returns a numbered JPEG of the picks and a list
+with notes. Clients with MCP Apps can display the gallery above. Some clients
+show only text. The walkthrough uses a scripted selection and the real tool
+results. Your assistant may choose differently.
+
+The demo searches only the nine bundled sunsets. It never opens your Google
+session. Your client may send the illustrations and prompt to its model.
+[Remove the demo or troubleshoot setup](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/CLIENTS.md#try-the-demo)
+before connecting your library.
 
 ## How it works
 

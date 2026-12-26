@@ -3,6 +3,19 @@
 All notable changes are recorded here. This project follows
 Semantic Versioning.
 
+## [1.4.0] - 2026-12-26
+
+### Added
+
+- Search the local demo with everyday phrases such as `sunset photos`. For other subjects the demo suggests how to inspect its nine illustrations.
+- See a numbered JPEG of your demo picks alongside the gallery and notes. Personal galleries still keep thumbnails in client metadata. Ask for a contact sheet to share the selected images with the model.
+- Try the Claude Code or Codex command in the README and watch a 12-second walkthrough using synthetic illustrations.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 1.3.0 without migration. Older demo clients can search for `sunset` and request a contact sheet for their picks.
+
 ## [1.3.0] - 2026-12-26
 
 ### Security

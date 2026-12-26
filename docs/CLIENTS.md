@@ -2,24 +2,27 @@
 
 ## Try the demo
 
-With `uvx` on your PATH, choose one command. No Google setup is needed.
+Follow the [demo instructions for Claude Code, Codex or JSON clients](../README.md#try-the-demo).
+If your client cannot find `uvx`, check that it is on the client's PATH.
+Running the server directly in a terminal waits for an MCP client.
 
-**Claude Code** (local to this project)
+Search for `sunset photos` to get all nine illustrations. Ask your assistant to
+use `photos_contact_sheet` to find particular subjects visually. The demo does
+not search by location or recognise arbitrary subjects. Its `photos_show`
+result includes the selected illustrations as a numbered JPEG, plus notes and
+gallery data. Image display depends on the client.
+
+Remove the demo before adding your personal library to avoid mixing up two
+servers with the same tool names. Use the matching command below, or delete
+the `photos-demo` entry from your JSON configuration.
 
 ```sh
-claude mcp add photos-demo --transport stdio --scope local -- uvx google-photos-mcp --demo
+claude mcp remove photos-demo --scope local
 ```
-
-**Codex** (personal configuration)
 
 ```sh
-codex mcp add photos-demo -- uvx google-photos-mcp --demo
+codex mcp remove photos-demo
 ```
-
-Restart the client and ask it to search the demo for `sunset`, compare a contact
-sheet and show three picks. The server speaks MCP over stdio. Running the server
-alone in a terminal will wait for a client. When finished, remove the entry with
-`claude mcp remove photos-demo --scope local` or `codex mcp remove photos-demo`.
 
 ## Connect your library
 
@@ -69,8 +72,9 @@ In Claude Desktop, open **Settings → Developer → Edit Config**. In Cursor,
 use your personal `~/.cursor/mcp.json`. If you already have an `mcpServers`
 object, add just its `photos` entry. Restart the application.
 
-These are configuration formats. The server is developed and tested on Linux.
-A desktop app on another machine cannot start it using a local Linux path.
+The demo and read-only startup with an empty session are tested on Linux,
+macOS and Windows. The real-account setup guide covers Linux. The startup
+tests do not verify Google sign-in or gallery rendering in desktop clients.
 
 ## VS Code
 
@@ -90,7 +94,10 @@ If you already use the older VS Code profile `mcp.json`, its top-level key is
    and client that accept image results.
 3. Ask to show the picks. [MCP Apps](https://modelcontextprotocol.io) clients
    that render `photos_show` display interactive cards. Other clients can still
-   use the returned dates, notes and links. Client versions and policies vary.
+   use the returned dates, notes and links. For a numbered image in a client
+   without cards, ask “Use `photos_contact_sheet` on just those picks, in order.”
+   This sends the selected images to the model again. Some clients hide tool
+   images from the conversation.
 
 With `--read-only`, `photos_status` reports `changes: []` and your client has no
 upload, album change, trash or restore tools. A zero budget by itself keeps
