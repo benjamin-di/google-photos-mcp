@@ -1,9 +1,10 @@
 name: PyPI
-# A vX.Y.Z tag builds the wheel and sdist from the tagged tree and uploads them to PyPI as
+# A vX.Y.Z tag builds the wheel and sdist from the tagged tree, uploads them to PyPI as
 # `google-photos-mcp` with trusted publishing (OIDC through the `pypi` environment; no token is
-# stored). Tag pushes upload once the repository variable PYPI_PUBLISH is `true`; until then,
-# or to retry, run it by hand on the tag: `gh workflow run pypi.yml --ref vX.Y.Z`. Files that
-# are already on PyPI are skipped, so a repeated run is harmless.
+# stored), and then publishes the verified release metadata to the MCP Registry via GitHub OIDC.
+# Tag pushes upload once the repository variable PYPI_PUBLISH is `true`; until then, or to retry,
+# run it by hand on the tag: `gh workflow run pypi.yml --ref vX.Y.Z`. Files that are already on
+# PyPI are skipped, so a repeated run is harmless.
 on:
   push:
     tags: ['v*.*.*']
@@ -39,3 +40,108 @@ jobs:
           uv run --no-project --with "./dist/google_photos_mcp-$version-py3-none-any.whl" python scripts/check-build-identity.py "$version" "$GITHUB_SHA"
       - name: Upload
         run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/
+
+  registry:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.1
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify the registry publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl --fail --location --silent --show-error -o "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error -o "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive"
+          tar xzf "$archive" mcp-publisher
+      - name: Prepare and validate the release metadata
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          jq --arg version "$version" '.version = $version | .packages[].version = $version' server.json > server-release.json
+          mv server-release.json server.json
+          ./mcp-publisher validate server.json
+      - name: Verify published PyPI metadata and Registry marker
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          python3 - "$version" <<'PYTHON'
+          import json
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit(f"Expected stable semantic version tag, got {version!r}")
+
+          with open("server.json", encoding="utf-8") as handle:
+              server = json.load(handle)
+          server_name = server.get("name")
+          packages = [p for p in server.get("packages", []) if p.get("registryType") == "pypi"]
+          if (server_name != "io.github.benjamin-di/google-photos-mcp"
+                  or len(packages) != 1 or len(server["packages"]) != 1
+                  or packages[0].get("identifier") != "google-photos-mcp"):
+              raise SystemExit("server.json must declare exactly one PyPI package and server name")
+          package_name = packages[0]["identifier"]
+          if server.get("version") != version or packages[0].get("version") != version:
+              raise SystemExit("server.json version does not match release tag")
+
+          url = f"https://pypi.org/pypi/{package_name}/{version}/json"
+          body = None
+          for attempt in range(6):
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as response:
+                      body = response.read(2_000_001)
+                  break
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 404 and attempt < 5:
+                      time.sleep(5)
+                      continue
+                  raise
+          if body is None or len(body) > 2_000_000:
+              raise SystemExit("PyPI metadata response missing or exceeded size limit")
+
+          metadata = json.loads(body)
+          info = metadata.get("info") if isinstance(metadata, dict) else None
+          if not isinstance(info, dict):
+              raise SystemExit("Invalid PyPI metadata payload")
+          if info.get("name") != package_name or info.get("version") != version:
+              raise SystemExit(
+                  f"PyPI metadata mismatch: got {info.get('name')}=={info.get('version')}, "
+                  f"expected {package_name}=={version}"
+              )
+          description = info.get("description") or ""
+          marker_pattern = re.compile(
+              r"mcp-name:\s*" + re.escape(server_name) + r"(?:$|[\s<]|-->)"
+          )
+          if not marker_pattern.search(description):
+              raise SystemExit(
+                  f"Published PyPI description for {package_name}=={version} is missing "
+                  f"Registry ownership marker 'mcp-name: {server_name}'"
+              )
+          print(f"Verified PyPI metadata and Registry marker for {package_name}=={version} ({server_name})")
+          PYTHON
+      - name: Publish the PyPI package to the MCP Registry
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

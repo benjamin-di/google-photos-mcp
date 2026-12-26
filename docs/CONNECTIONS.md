@@ -111,7 +111,7 @@ bookkeeping; it never changes a newer hold, control epoch, snapshot or verificat
    or reviewed account alias, never email, display name, browser input or a forwarded
    header. Account aliases must be unique per owner. Provision the Photos account and
    budget shares through the existing admin command first.
-4. Forward only the exact browser routes listed in the README. Strip Authorization and
+4. Forward only the exact browser routes listed in [Signing in with a link](REFERENCE.md#signing-in-with-a-link). Strip Authorization and
    untrusted identity headers, preserve cookies and Origin, and keep MCP admission in
    force for `/mcp`. `PHOTOS_PUBLIC_URL` is fixed configuration, never inferred from a
    request Host header. Apply the public path prefix consistently to links and callback.

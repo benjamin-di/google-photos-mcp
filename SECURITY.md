@@ -6,7 +6,7 @@ Advisories) on this repository. Do not open a public issue, and never post cooki
 `meta.json`, logs with account details or screenshots of a library.
 
 In scope: anything that lets photos-mcp write without admitted authority or its documented guards, reach a host outside the
-allowlist (README "Safety and Google posture"), leak the session, cookies or photos (in
+allowlist ([Safety and Google posture](docs/REFERENCE.md#safety-and-google-posture)), leak the session, cookies or photos (in
 tool output, logs, files or network traffic), or serve `/mcp` without a valid bearer.
 Google changing its private web API is not a vulnerability; open a normal issue.
 

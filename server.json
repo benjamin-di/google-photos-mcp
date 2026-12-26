@@ -1,0 +1,63 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.benjamin-di/google-photos-mcp",
+  "title": "Google Photos MCP",
+  "description": "Search your existing Google Photos library, see a gallery and organise albums. Unofficial.",
+  "version": "1.1.2",
+  "repository": {
+    "url": "https://github.com/benjamin-di/google-photos-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "google-photos-mcp",
+      "version": "1.1.2",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "GOOGLE_PHOTOS_EXPECTED_EMAIL",
+          "description": "Google account email address that the local session snapshot must match.",
+          "isRequired": true,
+          "format": "string",
+          "isSecret": false,
+          "placeholder": "you@example.com"
+        },
+        {
+          "name": "PHOTOS_SESSION_DIR",
+          "description": "Read-only directory holding the exported Google Photos session snapshot.",
+          "isRequired": true,
+          "format": "filepath",
+          "isSecret": false,
+          "placeholder": "/home/you/.photos-mcp/session"
+        },
+        {
+          "name": "PHOTOS_STATE_DIR",
+          "description": "Writable directory for local state, budgets, and thumbnail cache.",
+          "isRequired": true,
+          "format": "filepath",
+          "isSecret": false,
+          "placeholder": "/home/you/.photos-mcp/state"
+        },
+        {
+          "name": "PHOTOS_DAILY_WRITE_BUDGET",
+          "description": "Set to 0 to block library changes. Omitting this setting allows 500 write units per day.",
+          "isRequired": true,
+          "format": "number",
+          "isSecret": false,
+          "default": "0"
+        }
+      ]
+    }
+  ]
+}

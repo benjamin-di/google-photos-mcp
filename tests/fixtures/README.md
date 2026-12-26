@@ -21,8 +21,7 @@ files (`tests/test_fixture_privacy.py`), so any change to them is a deliberate, 
 
 ## Session snapshot sample (`session/`)
 
-`session/cookies.txt` and `session/meta.json` are a sample session snapshot (README
-"Session snapshot"; schema 2: Chrome 149 with per-kind header templates);
+`session/cookies.txt` and `session/meta.json` are a sample session snapshot ([Session snapshot](../../docs/REFERENCE.md#session-snapshot), schema 2: Chrome 149 with per-kind header templates);
 `session/meta.schema1.json` is the same in schema 1 (what `photos-mcp-session import`
 writes). Every value is fake. `tests/test_session.py` pins the field set, the template rules
 and the host-only rules, and `tests/test_curl_sender.py` keeps its Chrome version within 4

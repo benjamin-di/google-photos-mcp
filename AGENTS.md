@@ -15,7 +15,7 @@ a new RPC id, host or payload builder is a deliberate change there, never a side
 `connections_auth.py` owns the separate OIDC control plane through Authlib and a fixed
 configured issuer; it never adds identity-provider calls to the Google data transport.
 
-The session snapshot format (README "Session snapshot", `src/photos_mcp/session.py`,
+The session snapshot format (`docs/REFERENCE.md` under "Session snapshot", `src/photos_mcp/session.py`,
 `tests/fixtures/session/`) is an interface other tools write: keep it backward compatible
 and bump `schema` for an incompatible change.
 

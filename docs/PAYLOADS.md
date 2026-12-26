@@ -5,7 +5,7 @@
 > `photos_restore`, `photos_album_delete`) is in "Deleting". gpwc is vendored under
 > `src/photos_mcp/vendor/gpwc/`; the transport now uses curl_cffi, not `requests`.
 > RPC ids, payloads and field paths below are current; pacing, error handling and
-> caching follow README.md, which is authoritative where they differ.
+> caching follow the [reference](REFERENCE.md), which is authoritative where they differ.
 
 Every RPC id and request shape below was taken from source that was read for this
 document, never guessed. Two references, both pinned:
@@ -34,7 +34,7 @@ Line numbers below refer to those two commits.
 * An expired session never reaches the envelope: the initial GET is redirected to
   `accounts.google.com` (no `_gd` script → gpwc raises `IndexError`), and a
   `batchexecute` POST comes back as an HTML login page / 401 with no `wrb.fr` lines
-  (gpwc then returns an empty list). photos-mcp classifies these per README "Errors":
+  (gpwc then returns an empty list). photos-mcp classifies these under [Errors](REFERENCE.md#errors):
   only a sign-in or `google.com/photos/about` redirect (or an account mismatch) ends a
   generation; a page without `_gd` or HTML from batchexecute is `upstream_error`; a bare
   401 is `session_expired` but the generation is kept.

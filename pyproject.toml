@@ -1,7 +1,7 @@
 [project]
 name = "google-photos-mcp"
-version = "1.1.1"
-description = "MCP server for Google Photos libraries (search, view, albums) over the web app's private RPCs"
+version = "1.1.2"
+description = "Search your existing Google Photos library, see picks in a gallery and organise albums with an unofficial MCP server."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES"]

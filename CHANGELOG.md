@@ -3,6 +3,18 @@
 All notable changes are recorded here. This project follows
 Semantic Versioning.
 
+## [1.1.2] - 2026-12-26
+
+### Changed
+
+- Preview the gallery with synthetic examples and try local search with a zero write budget. The quick start explains what goes to your model and how to check your setup.
+- Find client configurations, tool details and hosting instructions in dedicated guides. Use the MCP Registry entry for local setup.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with 1.1.1. No state migration is required.
+
 ## [1.1.1] - 2026-12-23
 
 ### Fixed
