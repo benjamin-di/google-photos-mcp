@@ -103,6 +103,24 @@ NEXT_STEP: dict[str, str] = {
     ),
 }
 
+LOCAL_NEXT_STEP: dict[str, str] = {
+    "session_unavailable": (
+        "The Google session snapshot is missing or unreadable. Check PHOTOS_SESSION_DIR or export a fresh "
+        "session snapshot with photos-mcp-session, then check photos_status. Do not retry in a loop."
+    ),
+    "session_expired": (
+        "Google rejected the session. Sign in again if needed and export a fresh session snapshot with "
+        "photos-mcp-session. Retry once photos_status shows a newer generation."
+    ),
+}
+
+NEXT_STEP_BY_REASON: dict[tuple[str, str], str] = {
+    ("budget_exhausted", "writes_disabled"): (
+        "Library changes are disabled on this server (PHOTOS_DAILY_WRITE_BUDGET is 0). "
+        "Do not retry. Only the operator should decide whether to enable changes."
+    ),
+}
+
 RETRYABLE = frozenset({"busy", "upstream_error", "stale_token", "internal_error"})
 
 
@@ -116,26 +134,41 @@ class PhotosError(Exception):
         *,
         log_detail: str | None = None,
         album: dict[str, Any] | None = None,
+        reason: str | None = None,
     ) -> None:
         if code not in NEXT_STEP:
             raise ValueError(f"unknown error code {code}")
+        if reason is not None and (code, reason) not in NEXT_STEP_BY_REASON:
+            raise ValueError(f"unknown error reason {reason} for {code}")
         super().__init__(code)
         self.code = code
         self.detail = detail  # only for invalid_argument: our own validation text
         self.log_detail = log_detail
         self.album = album  # shared_album only: {id, title, count}, the title being other people's text
+        self.reason = reason
         self.mutation: dict[str, Any] | None = None
 
     def at_mutation(self, phase: str) -> PhotosError:
         """Clone with evidence from the tracked operation, never from the error code alone."""
         if phase not in {"before_write", "write_attempted", "read_back"}:
             raise ValueError("Invalid mutation phase")
-        error = PhotosError(self.code, self.detail, log_detail=self.log_detail, album=self.album)
+        error = PhotosError(
+            self.code,
+            self.detail,
+            log_detail=self.log_detail,
+            album=self.album,
+            reason=self.reason,
+        )
         error.mutation = {"phase": phase, "definitely_unsent": phase == "before_write"}
         return error
 
-    def payload(self) -> dict[str, Any]:
-        next_step = NEXT_STEP[self.code]
+    def payload(self, *, connect_available: bool = True) -> dict[str, Any]:
+        if self.reason is not None:
+            next_step = NEXT_STEP_BY_REASON[(self.code, self.reason)]
+        elif not connect_available and self.code in LOCAL_NEXT_STEP:
+            next_step = LOCAL_NEXT_STEP[self.code]
+        else:
+            next_step = NEXT_STEP[self.code]
         if self.code == "invalid_argument" and self.detail:
             next_step = f"{self.detail}. {next_step}"
         result = {"code": self.code, "next_step": next_step, "retryable": self.code in RETRYABLE}

@@ -93,6 +93,8 @@ def _iso(ts: float) -> str:
 
 def _error(exc: PhotosError) -> JSONResponse:
     text = PAGE_TEXT.get(exc.code)
+    if exc.reason == "writes_disabled":
+        text = "Adding photos is disabled on this server."
     if exc.code == "invalid_argument" and exc.detail:
         text = exc.detail[:1].upper() + exc.detail[1:] + "."
     body = {"error": {**exc.payload(), "message": text or "Something went wrong. Please try again in a minute."}}

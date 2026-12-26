@@ -815,3 +815,30 @@ def test_upload_started_before_disconnect_cannot_publish_after_resume(tmp_path, 
         assert response.json()["error"]["code"] == "account_not_connected"
         assert client.get(path).status_code == 404
     assert not published
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+def test_session_recovery_after_upload_uses_available_tools(svc, library, tmp_path, monkeypatch, hosted):
+    svc.sign_in_links = hosted
+
+    def expired(key):
+        raise PhotosError("session_expired")
+
+    monkeypatch.setattr(svc, "_sharing", expired)
+    result = svc.upload(staged(tmp_path), ALBUM, check_album=False)
+    assert result["item"]["id"] and len(library.uploads) == 1
+    error = result["album"]["error"]
+    assert error["code"] == "session_expired"
+    assert ("photos_connect" in error["next_step"]) == hosted
+    assert ("photos-mcp-session" in error["next_step"]) != hosted
+
+
+def test_upload_page_distinguishes_disabled_and_spent_budgets():
+    from photos_mcp.uploads import _error
+
+    for reason in ("writes_disabled", None):
+        response = _error(PhotosError("budget_exhausted", reason=reason))
+        assert response.status_code == 429
+        message = json.loads(response.body)["error"]["message"].lower()
+        assert ("tomorrow" in message) == (reason is None)
+        assert ("disabled" in message) == (reason is not None)

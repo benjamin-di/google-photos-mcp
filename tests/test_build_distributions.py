@@ -37,7 +37,7 @@ def test_built_release_artifacts_include_the_ignored_generated_stamp(tmp_path):
 
 
 @pytest.mark.parametrize("artifact", ["wheel", "sdist"])
-@pytest.mark.parametrize("change", ["source", "identity"])
+@pytest.mark.parametrize("change", ["source", "identity", "illustrations"])
 def test_distribution_acceptance_rejects_changed_source_or_identity(tmp_path, artifact, change):
     check = runpy.run_path(str(ROOT / "scripts/check-build-distributions.py"))["check"]
     source = tmp_path / "src"
@@ -47,6 +47,8 @@ def test_distribution_acceptance_rejects_changed_source_or_identity(tmp_path, ar
         path.parent.mkdir(parents=True)
         path.write_text(f'PACKAGE = "{package}"\n')
         files[f"{package}/__init__.py"] = path.read_bytes()
+    (source / "photos_mcp/sunsets.jpg").write_bytes(b"fake-art")
+    files["photos_mcp/sunsets.jpg"] = b"fake-art"
     stamp = {"service": "photos-mcp", "version": __version__, "source_revision": REVISION}
     files["photos_mcp/build_identity.json"] = json.dumps(stamp).encode()
     dist = tmp_path / "dist"
@@ -69,7 +71,9 @@ def test_distribution_acceptance_rejects_changed_source_or_identity(tmp_path, ar
     write_artifacts(files)
     check(tmp_path, __version__, REVISION)
     changed = dict(files)
-    if change == "source":
+    if change == "illustrations":
+        del changed["photos_mcp/sunsets.jpg"]
+    elif change == "source":
         changed["photos_login/__init__.py"] = b'PACKAGE = "stale-source"\n'
     else:
         changed["photos_mcp/build_identity.json"] = json.dumps({**stamp, "source_revision": "f" * 40}).encode()

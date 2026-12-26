@@ -3,6 +3,23 @@
 All notable changes are recorded here. This project follows
 Semantic Versioning.
 
+## [1.2.0] - 2026-12-26
+
+### Added
+
+- Try search, a numbered contact sheet, individual views and a gallery with nine synthetic sunsets. Run the local MCP server with `--demo` without signing in.
+- Use `--read-only` for local sessions without change tools, URL uploads or transfer links. The quick start and Registry entry use this mode. Account authority and the privacy of returned content still matter.
+
+### Fixed
+
+- Local session errors point to the session exporter. Servers with hosted sign-in continue to offer their connection page.
+- A zero daily write limit reports that changes are disabled. Waiting for midnight only helps when a positive daily budget has been spent.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 1.1.2. No data migration is needed. Remove the demo entry and disconnect read-only clients before downgrading. Older versions cannot enforce the same tool restrictions.
+
 ## [1.1.2] - 2026-12-26
 
 ### Changed

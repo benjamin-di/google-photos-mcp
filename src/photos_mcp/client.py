@@ -916,7 +916,12 @@ class PhotosService:
             return {**after, "added": _difference(after.get("count"), before.get("count"))}
         except PhotosError as exc:
             log.info("upload: the item is in the library, the album step failed (%s)", exc.code)
-            return {"id": key, "url": ALBUM_URL.format(key), "added": 0, "error": exc.payload()}
+            return {
+                "id": key,
+                "url": ALBUM_URL.format(key),
+                "added": 0,
+                "error": exc.payload(connect_available=self.sign_in_links),
+            }
 
     def _write(self, requests: list[Payload], *, action: str, album: str | None, items: int) -> list[Any]:
         """Send changes; every outcome goes to the audit log. Cached pages are dropped (they no longer hold)."""

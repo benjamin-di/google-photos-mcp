@@ -11,7 +11,7 @@ def check(root: Path, product_version: str, revision: str) -> None:
     expected = {
         path.relative_to(root / "src").as_posix(): path.read_bytes()
         for path in (root / "src").rglob("*")
-        if path.is_file() and path.suffix in {".py", ".html"}
+        if path.is_file() and path.suffix in {".py", ".html", ".jpg"}
     }
     identity = {"service": "photos-mcp", "version": product_version, "source_revision": revision}
     for pattern in ("*.whl", "*.tar.gz"):
@@ -35,7 +35,7 @@ def check(root: Path, product_version: str, revision: str) -> None:
             name: data
             for name, data in files.items()
             if name.split("/", 1)[0] in {"photos_mcp", "photos_login", "photos_maintenance"}
-            and Path(name).suffix in {".py", ".html"}
+            and Path(name).suffix in {".py", ".html", ".jpg"}
         }
         if packaged != expected:
             raise ValueError("Distribution application bytes differ from the selected source")

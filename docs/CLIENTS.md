@@ -1,5 +1,28 @@
 # Connect a local MCP client
 
+## Try the demo
+
+With `uvx` on your PATH, choose one command. No Google setup is needed.
+
+**Claude Code** (local to this project)
+
+```sh
+claude mcp add photos-demo --transport stdio --scope local -- uvx google-photos-mcp --demo
+```
+
+**Codex** (personal configuration)
+
+```sh
+codex mcp add photos-demo -- uvx google-photos-mcp --demo
+```
+
+Restart the client and ask it to search the demo for `sunset`, compare a contact
+sheet and show three picks. The server speaks MCP over stdio. Running the server
+alone in a terminal will wait for a client. When finished, remove the entry with
+`claude mcp remove photos-demo --scope local` or `codex mcp remove photos-demo`.
+
+## Connect your library
+
 Complete [installation and sign-in](../README.md#quick-start) first. The server
 runs on the machine where your client launches commands. Use absolute paths on
 that machine, including the path from `command -v google-photos-mcp`. Keep the
@@ -17,7 +40,7 @@ claude mcp add photos --transport stdio --scope local \
   --env PHOTOS_SESSION_DIR="$HOME/.photos-mcp/session" \
   --env PHOTOS_STATE_DIR="$HOME/.photos-mcp/state" \
   --env PHOTOS_DAILY_WRITE_BUDGET=0 \
-  -- "$(command -v google-photos-mcp)" --transport stdio
+  -- "$(command -v google-photos-mcp)" --transport stdio --read-only
 ```
 
 Open `/mcp` in Claude Code to check the connection.
@@ -30,7 +53,7 @@ and the email, then run `codex mcp get google_photos` to check the entry.
 ```toml
 [mcp_servers.google_photos]
 command = "/home/you/.local/bin/google-photos-mcp"
-args = ["--transport", "stdio"]
+args = ["--transport", "stdio", "--read-only"]
 
 [mcp_servers.google_photos.env]
 GOOGLE_PHOTOS_EXPECTED_EMAIL = "you@example.com"
@@ -69,8 +92,9 @@ If you already use the older VS Code profile `mcp.json`, its top-level key is
    that render `photos_show` display interactive cards. Other clients can still
    use the returned dates, notes and links. Client versions and policies vary.
 
-The zero budget stops library changes. Tools remain visible. Restrict tools in
-your client and review its data policy before connecting.
+With `--read-only`, `photos_status` reports `changes: []` and your client has no
+upload, album change, trash or restore tools. A zero budget by itself keeps
+those tools visible. Review your client’s data policy before connecting.
 
 ## Registry installs and remote clients
 

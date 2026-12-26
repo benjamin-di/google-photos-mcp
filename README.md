@@ -2,26 +2,52 @@
 
 <!-- mcp-name: io.github.benjamin-di/google-photos-mcp -->
 
-**Search your existing Google Photos library and see the best matches in your chat.**
-Your assistant can search by people, places, dates or text in images, inspect a
-contact sheet and show you its picks. You can then ask it to make an album.
+**Search your existing Google Photos library from Claude, Codex or another MCP client.**
+Ask your assistant to compare the pictures, explain its choices and show you a shortlist.
 
-> Find three sunsets from last summer. Pick different scenes and tell me why you chose each one.
+> Find my sunset photos. Choose three that would look good together as a set of prints.
 
-![Three gallery cards with dates and notes showing sailboats at golden hour, layered mountain ridges and a lighthouse at dusk](https://raw.githubusercontent.com/benjamin-di/google-photos-mcp/main/docs/gallery.jpg)
+![A contact sheet of nine sunsets and three gallery picks with notes about the sails, mountain ridges and lighthouse](https://raw.githubusercontent.com/benjamin-di/google-photos-mcp/main/docs/selection.jpg)
 
-*The actual gallery with synthetic images and sample notes. Clients with MCP Apps
-support can open each pick in Google Photos. Other clients receive the list as JSON.*
+*Real demo output with synthetic images and example picks. A vision model can
+inspect the contact sheet. Clients with MCP Apps can display the gallery.
+Other clients receive the selections and notes as JSON.*
 
-[Quick start](#quick-start) · [Client setup](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/CLIENTS.md) · [Privacy](#privacy) · [Tool reference](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/REFERENCE.md#tools) · [PyPI](https://pypi.org/project/google-photos-mcp/)
+[Try the demo](#try-the-demo) · [Connect Google Photos](#quick-start) · [Client setup](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/CLIENTS.md) · [Privacy](#privacy) · [PyPI](https://pypi.org/project/google-photos-mcp/)
+
+## Try the demo
+
+**No Google account or browser needed.** With [uv](https://docs.astral.sh/uv/)
+installed, add this local stdio server to your MCP client.
+
+```json
+{
+  "mcpServers": {
+    "photos-demo": {
+      "command": "uvx",
+      "args": ["google-photos-mcp", "--demo"]
+    }
+  }
+}
+```
+
+[Claude Code and Codex shortcuts](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/CLIENTS.md#try-the-demo)
+
+Restart the client and ask it to **search for `sunset`, compare all nine on a
+contact sheet and show three picks with notes**. Try asking for one with a
+lighthouse and two without. Your assistant makes the choices.
+
+The demo server uses only the bundled illustrations. It recognises `sunset` and
+`sunsets`, has no account links and never opens your session. Your client may
+send the samples and your prompt to its model. Remove `photos-demo` when done.
 
 ## How it works
 
 Since [31 March 2025](https://developers.google.com/photos/support/updates), Google's
 Library API limits access to media created by the calling app. The Picker API lets
 you choose items yourself. This [MCP](https://modelcontextprotocol.io) server uses
-the Google Photos web app's own search, so your assistant can look through existing
-photos without a manual selection or a separate index.
+the Google Photos web app's own search. Find people, places, dates or text in
+images without selecting files by hand or building a separate index.
 
 Google can return loose matches. A vision-capable assistant can check the images
 before recommending any. Partner sharing and the Locked Folder are outside the
@@ -77,7 +103,7 @@ for the format your client expects.
   "mcpServers": {
     "photos": {
       "command": "/home/you/.local/bin/google-photos-mcp",
-      "args": ["--transport", "stdio"],
+      "args": ["--transport", "stdio", "--read-only"],
       "env": {
         "GOOGLE_PHOTOS_EXPECTED_EMAIL": "you@example.com",
         "PHOTOS_SESSION_DIR": "/home/you/.photos-mcp/session",
@@ -89,15 +115,15 @@ for the format your client expects.
 }
 ```
 
-**Start with zero library writes.** This example blocks changes to Google Photos.
-Write tools still appear and an upload can still fetch a URL or stage a file.
-The budget does not limit account authority, reads or data sent to the model.
-Disable unwanted tools in your client too.
+**Start read-only.** This command leaves out album changes, uploads, trash,
+restore and transfer links. It also forces the write budget to zero. The session
+still carries full account authority. Searches, local cache writes and sending
+results to the model still work.
 
 ### 4. Try a search
 
 Restart your client and ask it to run `photos_status`. Look for `session.state`
-of `ok` and `budgets.write_daily` of `0`. This checks local state only.
+of `ok`, `changes` of `[]` and `budgets.write_daily` of `0`. This checks local state only.
 Try a real search for something you know is in your library.
 
 > Find up to four beach photos. Check the pictures and show me only ones with waves.
@@ -116,7 +142,9 @@ repeat the export in step 2, signing in again if needed.
 | “Find the part of this video where the boat leaves the harbour.” | Samples numbered stills, without audio. Requires [video support](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/REFERENCE.md#video). |
 | “Create a private album called Summer Light with those three sunsets.” | Creates an album after you enable writes. |
 
-To enable changes, set a positive daily write budget and restart the server.
+To enable changes, remove `--read-only`, set a positive daily write budget
+and restart the server. A zero budget alone still exposes upload tools that
+can fetch a URL or stage a file.
 Omitting the setting gives **500 units per account per day**. Require client
 approval before removing items, deleting albums, moving photos to trash or
 adding to shared albums. The server flags these tools as destructive.

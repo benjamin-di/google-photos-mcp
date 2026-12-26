@@ -36,8 +36,11 @@ MCP client (stdio, or HTTP + bearer) ◀──▶ photos-mcp ─┘   state dir:
                                         # its Linux system libraries, which needs root)
    ```
 
-   The examples below use the normal write budget (500 per day). For a zero-write trial,
-   set `PHOTOS_DAILY_WRITE_BUDGET=0` in the server environment. You can also use the image `ghcr.io/benjamin-di/google-photos-mcp` for the server.
+   The examples below use the normal write budget (500 per day). For local stdio, add
+   `--read-only` to omit change and transfer tools and force a zero write budget.
+   Remove hosted URL and trusted header settings first. This mode still writes local
+   state and cache files. Setting `PHOTOS_DAILY_WRITE_BUDGET=0` alone blocks library
+   changes but leaves change tools, URL fetching and upload staging available. You can also use the image `ghcr.io/benjamin-di/google-photos-mcp` for the server.
 
 2. **Create a session snapshot** in a private directory, one of two ways:
 
@@ -352,7 +355,7 @@ removal automatically; see [mutation evidence](conditional-album-cleanup.md#muta
 | `schema_changed` | no `wrb.fr` envelope, all `er`, undecodable data, parser invariant | that tool fails |
 | `media_session_required` | image request redirected to sign-in or consent (or HTML/401); never affects the session | that item fails |
 | `item_unavailable` | 403/404 for one item, not an image, bomb, unknown id | that item only |
-| `budget_exhausted` | daily RPC or thumbnail budget spent | until midnight in `PHOTOS_BUDGET_TZ` |
+| `budget_exhausted` | daily RPC, thumbnail or write budget reached | a zero limit stays disabled until reconfigured, spent daily units reset at midnight in `PHOTOS_BUDGET_TZ` |
 | `busy` | waited 30 s for the single request slot | retryable |
 | `upstream_error` | 5xx or network after 2 retries (a body must finish within 30 s), an app page without `_gd`, HTML or a redirect inside Google from batchexecute | retryable; the generation is kept |
 | `invalid_argument`, `invalid_cursor`, `cursor_expired`, `internal_error` | our own checks | as named |

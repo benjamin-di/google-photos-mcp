@@ -116,6 +116,12 @@ class StateStore:
             budget = self._budget()
             used = int(budget.get(kind) or 0)
             if used + count > limit:
+                if kind == "write" and limit == 0:
+                    raise PhotosError(
+                        "budget_exhausted",
+                        log_detail="write budget disabled (0)",
+                        reason="writes_disabled",
+                    )
                 raise PhotosError("budget_exhausted", log_detail=f"{kind} budget {limit} spent")
             budget[kind] = used + count
             self._save()

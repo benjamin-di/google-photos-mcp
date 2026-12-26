@@ -3,7 +3,7 @@
   "name": "io.github.benjamin-di/google-photos-mcp",
   "title": "Google Photos MCP",
   "description": "Search your existing Google Photos library, see a gallery and organise albums. Unofficial.",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "repository": {
     "url": "https://github.com/benjamin-di/google-photos-mcp",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "google-photos-mcp",
-      "version": "1.1.2",
+      "version": "1.2.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -22,6 +22,10 @@
           "type": "named",
           "name": "--transport",
           "value": "stdio"
+        },
+        {
+          "type": "named",
+          "name": "--read-only"
         }
       ],
       "environmentVariables": [
@@ -51,7 +55,7 @@
         },
         {
           "name": "PHOTOS_DAILY_WRITE_BUDGET",
-          "description": "Set to 0 to block library changes. Omitting this setting allows 500 write units per day.",
+          "description": "Keep at 0. To enable changes, remove --read-only and choose a positive daily budget.",
           "isRequired": true,
           "format": "number",
           "isSecret": false,
