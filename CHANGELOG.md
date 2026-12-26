@@ -3,6 +3,17 @@
 All notable changes are recorded here. This project follows
 Semantic Versioning.
 
+## [1.2.1] - 2026-12-26
+
+### Changed
+
+- Find the hosted sign-in guide and see where the browser profile stays when a shared server refreshes a session.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with v1.2.0. No runtime changes.
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

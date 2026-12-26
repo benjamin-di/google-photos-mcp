@@ -162,6 +162,13 @@ and cannot empty the trash, edit photos or change who shares an album.
   Revoke the browser session in your Google account security settings. Keep
   any remaining local files private. [Hosted disconnect and recovery](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/CONNECTIONS.md)
 
+## Hosted sign-in
+
+For a shared server, the account owner opens a [sign-in link](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/REFERENCE.md#signing-in-with-a-link)
+and signs in to Google through [signin-window](https://github.com/benjamin-di/signin-window).
+The browser profile stays on the login service so it can refresh the session.
+See [self-hosting setup](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/DEPLOYMENT.md#first-time-http-setup).
+
 ## Documentation
 
 | Guide | Contents |

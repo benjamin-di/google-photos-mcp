@@ -493,7 +493,7 @@ server = [
 
 [[package]]
 name = "google-photos-mcp"
-version = "1.2.0"
+version = "1.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "curl-cffi" },
