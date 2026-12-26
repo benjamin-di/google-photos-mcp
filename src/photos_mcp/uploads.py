@@ -48,7 +48,9 @@ FILES_PER_LINK = 100
 MAX_LINKS = 100  # open links on the server; the oldest goes first
 LINKS_PER_HOUR = 30  # per account
 GATE_WAIT = 300.0  # a file waits this long for one of the server's upload slots (upload.Gate), before it is read
+ACCOUNT_SLOTS = 1  # max concurrent upload slots per named account on a multi-account server
 BODY_IDLE = 60.0  # a body that sends nothing for this long is dropped
+BODY_DEADLINE = 1800.0  # a whole upload body must arrive within this long (a trickle cannot hold a slot forever)
 WRITE_BATCH = 1024**2  # received bytes go to the staging file in batches this large, off the event loop
 NAME_MAX = 1000
 LINK_ID = re.compile(r"[A-Za-z0-9_-]{32,64}\Z")
@@ -111,6 +113,7 @@ class UploadLinks:
         clock=time.time,
         run_for=None,
         revision_for=None,
+        account_count: Callable[[], int] | None = None,
     ) -> None:
         assert settings.public_url
         self.public_url = settings.public_url.rstrip("/")
@@ -119,9 +122,11 @@ class UploadLinks:
         self._service_for = service_for
         self._revision_for = revision_for or (lambda account: None)
         self._run_for = run_for or (lambda account, operation: operation(service_for(account)))
+        self._account_count = account_count
         self._clock = clock
         self._links: dict[str, Link] = {}
         self._made: dict[str | None, collections.deque] = {}
+        self._active: dict[str, int] = {}
         self._misses = Misses()
         self.gate = gate
         self._lock = threading.Lock()
@@ -211,14 +216,35 @@ class UploadLinks:
             if added:
                 link.files += 1
 
-    async def _slot(self) -> bool:
-        """One of the server's upload slots, waited for before the body is read (the client's upload just pauses)."""
-        waited = 0.0
-        while not self.gate.try_acquire():
-            if waited >= GATE_WAIT:
+    def _try_acquire_slot(self, account: str | None) -> bool:
+        multi = self._account_count is None or self._account_count() > 1
+        with self._lock:
+            if multi and account is not None and self._active.get(account, 0) >= ACCOUNT_SLOTS:
                 return False
-            await anyio.sleep(0.5)
-            waited += 0.5
+            if not self.gate.try_acquire():
+                return False
+            if account is not None:
+                self._active[account] = self._active.get(account, 0) + 1
+            return True
+
+    def _release_slot(self, account: str | None) -> None:
+        with self._lock:
+            if account is not None:
+                left = self._active.get(account, 0) - 1
+                if left > 0:
+                    self._active[account] = left
+                else:
+                    self._active.pop(account, None)
+        self.gate.release()
+
+    async def _slot(self, account: str | None) -> bool:
+        """One of the server's upload slots, waited for before the body is read (the client's upload just pauses)."""
+        deadline = time.monotonic() + GATE_WAIT
+        while not self._try_acquire_slot(account):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await anyio.sleep(min(0.5, remaining))
         return True
 
     # -- one file -----------------------------------------------------------------------------------------------
@@ -236,7 +262,7 @@ class UploadLinks:
         added = slot = False
         svc: PhotosService | None = None
         try:
-            slot = await self._slot()
+            slot = await self._slot(link.account)
             if not slot:
                 raise PhotosError("busy", log_detail="no upload slot")
             svc = await anyio.to_thread.run_sync(self._service_for, link.account)
@@ -267,7 +293,7 @@ class UploadLinks:
             return _error(PhotosError("internal_error"))
         finally:
             if slot:
-                self.gate.release()
+                self._release_slot(link.account)
             self._release(link, added=added)
         result.pop("freshness", None)
         result["files_left"] = max(0, FILES_PER_LINK - link.files)
@@ -278,25 +304,26 @@ class UploadLinks:
     @staticmethod
     async def _read(request: Request, staging: Staging, length: int) -> None:
         """The body into ``staging``: refused once its head shows it is not media, dropped after ``BODY_IDLE`` without
-        a byte; disk writes and hashing run in a worker thread, in batches."""
+        a byte or ``BODY_DEADLINE`` overall; disk writes and hashing run in a worker thread, in batches."""
         chunks = request.stream().__aiter__()
         batch = bytearray()
         received = 0
-        while True:
-            try:
-                with anyio.fail_after(BODY_IDLE):
-                    chunk = await chunks.__anext__()
-            except StopAsyncIteration:
-                break
-            received += len(chunk)
-            if received > length:
-                raise invalid("the body is longer than its Content-Length")
-            batch += chunk
-            if len(batch) >= (WRITE_BATCH if staging.size else SNIFF_BYTES):
+        with anyio.fail_after(BODY_DEADLINE):
+            while True:
+                try:
+                    with anyio.fail_after(BODY_IDLE):
+                        chunk = await chunks.__anext__()
+                except StopAsyncIteration:
+                    break
+                received += len(chunk)
+                if received > length:
+                    raise invalid("the body is longer than its Content-Length")
+                batch += chunk
+                if len(batch) >= (WRITE_BATCH if staging.size else SNIFF_BYTES):
+                    await anyio.to_thread.run_sync(staging.write, bytes(batch))
+                    batch.clear()
+            if batch:
                 await anyio.to_thread.run_sync(staging.write, bytes(batch))
-                batch.clear()
-        if batch:
-            await anyio.to_thread.run_sync(staging.write, bytes(batch))
         if received != length:
             raise invalid("the body is shorter than its Content-Length")
 

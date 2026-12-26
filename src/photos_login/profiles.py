@@ -38,6 +38,11 @@ class Paths:
             raise ValueError("bad account id")
         return self.sessions / account
 
+    def staging(self, account: str) -> Path:
+        if not valid_id(account):
+            raise ValueError("bad account id")
+        return self.sessions / ".staging" / account
+
     def keeper(self, account: str) -> dict[str, Any] | None:
         try:
             data = json.loads((self.session(account) / KEEPER_FILE).read_text(encoding="utf-8"))
@@ -99,6 +104,12 @@ class Paths:
         shutil.rmtree(self.profile(account), ignore_errors=True)
 
     def forget(self, account: str) -> None:
-        """Everything kept for an account: its browser profile (its Google sign-in) and its snapshot."""
-        self.wipe_profile(account)
-        shutil.rmtree(self.session(account), ignore_errors=True)
+        """Everything kept for an account: its browser profile, published snapshot, and staged snapshots."""
+        targets = (self.profile(account), self.session(account), self.staging(account))
+        for path in targets:
+            try:
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                pass
+        if any(path.exists() for path in targets):
+            raise OSError(f"account {account} credentials remain after forget")

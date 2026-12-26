@@ -7,8 +7,11 @@ responses are parsed by :mod:`photos_mcp.rpc`. Nothing here formats exception te
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
+import os
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -151,6 +154,17 @@ class _Page:
     items: list[Any]
     next_token: str | None
     extra: Any = None
+
+
+@dataclass
+class _MutationPhase:
+    phase: str = "before_write"
+
+    def write_attempted(self) -> None:
+        self.phase = "write_attempted"
+
+    def read_back(self) -> None:
+        self.phase = "read_back"
 
 
 def media_url(info: rpc.ItemInfo) -> str | None:
@@ -314,6 +328,7 @@ class PhotosService:
         self.account = account
         self.sign_in_links = sign_in_links
         self._conditional = False
+        self._connection_binding: str | None = None
         self._t = transport
         self._cache = cache
         self._cursors = cursors or CursorStore()
@@ -334,7 +349,7 @@ class PhotosService:
     def state(self) -> StateStore:
         return self._t.state
 
-    def fresh_view(self) -> PhotosService:
+    def fresh_view(self, connection_binding: str | None = None) -> PhotosService:
         """Keep conditional pages/album metadata isolated from concurrent unbound calls.
 
         Cursors retain only pagination state, not page contents. Session and HTTP
@@ -349,25 +364,92 @@ class PhotosService:
             sign_in_links=self.sign_in_links,
         )
         view._conditional = True
+        view._connection_binding = (
+            connection_binding if connection_binding is not None else self._read_connection_binding()
+        )
         return view
 
-    def _album_page(self, data: Any, key: str) -> rpc.RawAlbumPage:
-        # The general parser tolerates missing fields. Conditional observations
-        # must never turn discarded records or continuation into absence evidence.
+    def _read_connection_binding(self) -> str | None:
+        """Read the active accepted publication binding for this account, when managed."""
+        db_path = self.state.path.parent / "connections" / "browser.sqlite3"
+        if not db_path.is_file():
+            return None
+        account_id = (
+            self.account.id if self.account is not None else os.environ.get("PHOTOS_CONDITIONAL_NATIVE_ACCOUNT")
+        )
+        try:
+            with contextlib.closing(
+                sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+            ) as db:
+                if account_id:
+                    row = db.execute(
+                        "SELECT account, epoch, binding FROM accepted_publications WHERE account=? AND ready=1",
+                        (account_id,),
+                    ).fetchone()
+                else:
+                    rows = db.execute(
+                        "SELECT account, epoch, binding FROM accepted_publications WHERE ready=1 ORDER BY account"
+                    ).fetchall()
+                    row = rows[0] if len(rows) == 1 else None
+        except (sqlite3.Error, OSError):
+            return None
+        if row is None:
+            return None
+        return f"{row[0]}\x00{row[1]}\x00{row[2]}"
+
+    def _scope(self, kind: str, ident: str = "") -> str:
         if self._conditional:
+            account_id = self.account.id if self.account is not None else ""
+            binding = self._connection_binding or ""
+            return scope_of(kind, f"{ident}\x00cond\x00{account_id}\x00{binding}")
+        return scope_of(kind, ident)
+
+    def _album_page(self, data: Any, key: str, *, strict: bool = False) -> rpc.RawAlbumPage:
+        # The general parser tolerates missing fields. Conditional observations and
+        # mutation preflights/read-backs must never turn mismatched album identity
+        # or discarded records/continuation into valid state.
+        if self._conditional or strict:
             if not isinstance(data, list) or len(data) < 4:
-                raise PhotosError("schema_changed", log_detail="conditional album page shape")
+                raise PhotosError("schema_changed", log_detail="album page shape")
             items, token, meta = data[1:4]
             if not isinstance(items, list) or any(
                 not isinstance(item, list) or not item or not isinstance(item[0], str) or not ID_RE.fullmatch(item[0])
                 for item in items
             ):
-                raise PhotosError("schema_changed", log_detail="conditional album item structure")
+                raise PhotosError("schema_changed", log_detail="album item structure")
             if token is not None and not isinstance(token, str):
-                raise PhotosError("schema_changed", log_detail="conditional album continuation structure")
+                raise PhotosError("schema_changed", log_detail="album continuation structure")
             if not isinstance(meta, list) or not meta or meta[0] != key:
-                raise PhotosError("schema_changed", log_detail="conditional album identity missing or mismatched")
+                raise PhotosError("schema_changed", log_detail="album identity missing or mismatched")
         return rpc.parse_album_page(data)
+
+    def _run_mutation(self, fn: Callable[[_MutationPhase], T], *, track_phase: bool = False) -> T:
+        """Shared mutation-phase lifecycle (before_write -> write_attempted -> read_back).
+
+        ``track_phase=True`` (``album_remove``) attaches exact ``at_mutation`` phase evidence.
+        Other mutators keep pre-write errors ordinary and convert any post-write read-back
+        failure into non-retryable ``outcome_unknown``.
+        """
+        ctx = _MutationPhase()
+        try:
+            return fn(ctx)
+        except PhotosError as exc:
+            if track_phase:
+                raise (exc if exc.mutation is not None else exc.at_mutation(ctx.phase)) from None
+            if ctx.phase == "read_back":
+                detail = f"post-write read-back failed: {exc.code}"
+                if exc.log_detail:
+                    detail = f"{detail} ({exc.log_detail})"
+                raise PhotosError("outcome_unknown", log_detail=detail) from None
+            raise
+        except Exception as exc:
+            if track_phase:
+                raise PhotosError("internal_error").at_mutation(ctx.phase) from None
+            if ctx.phase == "read_back":
+                raise PhotosError(
+                    "outcome_unknown", log_detail=f"post-write read-back failed: {type(exc).__name__}"
+                ) from None
+            raise
 
     # -- tools --------------------------------------------------------------------------
 
@@ -392,7 +474,7 @@ class PhotosService:
             return _Page(page.items, page.next_token)
 
         fetch = self._filtered(fetch_raw, _media_filter(media)) if media != "all" else fetch_raw
-        scope = scope_of("search", f"{query.casefold()}\x00{media}")
+        scope = self._scope("search", f"{query.casefold()}\x00{media}")
         items, next_cursor, coverage = self._paged(scope, cursor, limit, fetch)
         coverage["archive_included"] = True  # Google's search finds archived items too
         return self._with_details(self._listing(items, next_cursor, coverage), details)
@@ -440,10 +522,11 @@ class PhotosService:
                 return _Page(page.items, page.next_token, {"id": key, "title": page.title, "count": page.item_count})
 
             fetch = self._filtered(fetch_album, keep) if media != "all" else fetch_album
-            items, next_cursor, coverage = self._paged(scope_of("album", f"{key}\x00{media}"), cursor, limit, fetch)
+            album_scope = self._scope("album", f"{key}\x00{media}")
+            items, next_cursor, coverage = self._paged(album_scope, cursor, limit, fetch)
             coverage["archive_included"] = True
             result = self._listing(items, next_cursor, coverage, album_id=key)
-            album = self._last_extra(scope_of("album", f"{key}\x00{media}"))
+            album = self._last_extra(album_scope)
             if album:
                 result["album"] = _compact({**album, "url": ALBUM_URL.format(key)})
             return self._with_details(result, details)
@@ -455,7 +538,7 @@ class PhotosService:
                 return _Page(page.items, page.next_token)
 
             fetch = self._filtered(fetch_trash, keep) if media != "all" else fetch_trash
-            items, next_cursor, coverage = self._paged(scope_of(source, media), cursor, limit, fetch)
+            items, next_cursor, coverage = self._paged(self._scope(source, media), cursor, limit, fetch)
             coverage["archive_included"] = True
             return self._with_details(self._listing(items, next_cursor, coverage), details)
 
@@ -467,7 +550,7 @@ class PhotosService:
                 return _Page(page.items, page.next_token)
 
             fetch = self._filtered(fetch_filtered_view, keep) if media != "all" else fetch_filtered_view
-            items, next_cursor, coverage = self._paged(scope_of(source, media), cursor, limit, fetch)
+            items, next_cursor, coverage = self._paged(self._scope(source, media), cursor, limit, fetch)
             coverage["archive_included"] = True  # these views list archived items too
             return self._with_details(self._listing(items, next_cursor, coverage), details)
 
@@ -500,7 +583,7 @@ class PhotosService:
             fetch = self._filtered(fetch_raw, lambda i: keep(i) and (not dated or in_range(i)), stop=past)
         else:
             fetch = fetch_raw
-        scope = scope_of(source, f"{from_date}\x00{to_date}\x00{media}")
+        scope = self._scope(source, f"{from_date}\x00{to_date}\x00{media}")
         items, next_cursor, coverage = self._paged(scope, cursor, limit, fetch)
         coverage["archive_included"] = source == "archive"
         # Recorded live: lcxiM library records end before the archived flag (index 13), but the
@@ -607,7 +690,7 @@ class PhotosService:
                     self._created_albums.pop(album.album_key, None)
             return _Page(albums, next_token)
 
-        albums, next_cursor, coverage = self._paged(scope_of("albums"), cursor, limit, fetch)
+        albums, next_cursor, coverage = self._paged(self._scope("albums"), cursor, limit, fetch)
         coverage.pop("shared_partner", None)
         return {
             "albums": [
@@ -655,52 +738,80 @@ class PhotosService:
     def album_create(self, title: str, ids: list[str] | None = None) -> dict[str, Any]:
         """A new album, with up to 50 items in it. Never repeated on its own: a failure after sending is
         outcome_unknown (photos_albums tells whether it exists)."""
-        name = title.strip() if isinstance(title, str) else ""
-        if not name or len(name) > ALBUM_TITLE_MAX:
-            raise invalid(f"title must be 1 to {ALBUM_TITLE_MAX} characters")
-        keys = check_ids(ids, ALBUM_ITEMS_MAX) if ids else []
-        self.state.take("write", 1 + len(keys))
-        (created,) = self._write([album_payloads.CreateAlbum(name)], action="create", album=None, items=0)
-        key = rpc.path(created, 0, 0)
-        if not isinstance(key, str) or not ID_RE.fullmatch(key):
-            raise PhotosError("refused", log_detail="OXvT9d returned no album key")
-        with self._lock:
-            self._album_shared[key] = False
-            self._created_albums[key] = self._clock()
-        self.state.audit({"action": "created", "album": key})
-        added = 0
-        if keys:
-            self._write([album_payloads.AddItemsToExistingAlbum(keys, key)], action="add", album=key, items=len(keys))
-        after = self._album_state(key)
-        if keys and after.get("count") is not None:
-            added = after["count"]
-        return {"album": after, "created": True, "requested": len(keys), "added": added, "freshness": self._freshness()}
+
+        def run(phase: _MutationPhase) -> dict[str, Any]:
+            name = title.strip() if isinstance(title, str) else ""
+            if not name or len(name) > ALBUM_TITLE_MAX:
+                raise invalid(f"title must be 1 to {ALBUM_TITLE_MAX} characters")
+            keys = check_ids(ids, ALBUM_ITEMS_MAX) if ids else []
+            self.state.take("write", 1 + len(keys))
+            phase.write_attempted()
+            (created,) = self._write([album_payloads.CreateAlbum(name)], action="create", album=None, items=0)
+            key = rpc.path(created, 0, 0)
+            if not isinstance(key, str) or not ID_RE.fullmatch(key):
+                raise PhotosError("refused", log_detail="OXvT9d returned no album key")
+            with self._lock:
+                self._album_shared[key] = False
+                self._created_albums[key] = self._clock()
+            self.state.audit({"action": "created", "album": key})
+            added = 0
+            if keys:
+                self._write(
+                    [album_payloads.AddItemsToExistingAlbum(keys, key)], action="add", album=key, items=len(keys)
+                )
+            phase.read_back()
+            after = self._album_state(key)
+            if keys and after.get("count") is not None:
+                added = after["count"]
+            return {
+                "album": after,
+                "created": True,
+                "requested": len(keys),
+                "added": added,
+                "freshness": self._freshness(),
+            }
+
+        return self._run_mutation(run)
 
     def album_add(self, album_id: str, ids: list[str]) -> dict[str, Any]:
         """Add up to 50 items (ids from search or list) to an album only this account sees; Google keeps one copy of
         an item already in it. A shared album is refused (``album_add_shared``). The outcome is read back."""
-        key = _album_key(album_id)
-        keys = check_ids(ids, ALBUM_ITEMS_MAX)
-        before = self.private_album(key)
-        return self._album_add(key, keys, before, album_payloads.AddItemsToExistingAlbum(keys, key))
+
+        def run(phase: _MutationPhase) -> dict[str, Any]:
+            key = _album_key(album_id)
+            keys = check_ids(ids, ALBUM_ITEMS_MAX)
+            before = self.private_album(key)
+            return self._album_add(phase, key, keys, before, album_payloads.AddItemsToExistingAlbum(keys, key))
+
+        return self._run_mutation(run)
 
     def album_add_shared(self, album_id: str, album_title: str, ids: list[str]) -> dict[str, Any]:
         """Add up to 50 items to a shared album, where everyone in it sees them. ``album_title`` must be the album's
         title now, so the person's approval of the call names the album and not only its id."""
-        key = _album_key(album_id)
-        keys = check_ids(ids, ALBUM_ITEMS_MAX)
-        before = self._album_state(key, fresh=True)
-        self._known_sharing(before)
-        if not before["shared"]:
-            raise invalid("this album is not shared: use photos_album_add")
-        title = album_title.strip() if isinstance(album_title, str) else ""
-        if title != (before.get("title") or "").strip():
-            raise invalid("album_title is not this album's title: read it from photos_albums and ask the person again")
-        return self._album_add(key, keys, before, album_payloads.AddItemsToExistingSharedAlbum(keys, key))
 
-    def _album_add(self, key: str, keys: list[str], before: dict[str, Any], payload: Payload) -> dict[str, Any]:
+        def run(phase: _MutationPhase) -> dict[str, Any]:
+            key = _album_key(album_id)
+            keys = check_ids(ids, ALBUM_ITEMS_MAX)
+            before = self._album_state(key, fresh=True)
+            self._known_sharing(before)
+            if not before["shared"]:
+                raise invalid("this album is not shared: use photos_album_add")
+            title = album_title.strip() if isinstance(album_title, str) else ""
+            if title != (before.get("title") or "").strip():
+                raise invalid(
+                    "album_title is not this album's title: read it from photos_albums and ask the person again"
+                )
+            return self._album_add(phase, key, keys, before, album_payloads.AddItemsToExistingSharedAlbum(keys, key))
+
+        return self._run_mutation(run)
+
+    def _album_add(
+        self, phase: _MutationPhase, key: str, keys: list[str], before: dict[str, Any], payload: Payload
+    ) -> dict[str, Any]:
         self.state.take("write", len(keys))
+        phase.write_attempted()
         self._write([payload], action="add", album=key, items=len(keys))
+        phase.read_back()
         after = self._album_state(key)
         return {
             "album": after,
@@ -734,8 +845,8 @@ class PhotosService:
         """Remove up to 50 items from an album (they stay in the library). Only the ids its own listing holds are
         removed (Google's remove RPC names no album, so a key from another album would act there); the outcome is
         read back from the album. The client asks the person before this runs (it is on the registry's ask list)."""
-        phase = "before_write"
-        try:
+
+        def run(phase: _MutationPhase) -> dict[str, Any]:
             key = _album_key(album_id)
             keys = check_ids(ids, ALBUM_ITEMS_MAX)
             before = self._album_state(key, fresh=True)
@@ -749,9 +860,9 @@ class PhotosService:
                 if before["shared"]
                 else album_payloads.RemoveItemsFromAlbum(found)
             )
-            phase = "write_attempted"
+            phase.write_attempted()
             self._write([payload], action="remove", album=key, items=len(found))
-            phase = "read_back"
+            phase.read_back()
             after = self._album_state(key)
             return {
                 "album": after,
@@ -761,71 +872,93 @@ class PhotosService:
                 "freshness": self._freshness(),
                 "mutation": {"phase": "read_back", "definitely_unsent": False},
             }
-        except PhotosError as exc:
-            raise (exc if exc.mutation is not None else exc.at_mutation(phase)) from None
-        except Exception:
-            raise PhotosError("internal_error").at_mutation(phase) from None
+
+        return self._run_mutation(run, track_phase=True)
 
     def album_delete(self, album_id: str) -> dict[str, Any]:
         """Delete one of this account's own albums (its photos stay in the library), read back: the album no longer
         opens. A shared album is left to the app (deleting it changes it for everyone in it)."""
-        key = _album_key(album_id)
-        state = self._album_state(key, fresh=True)
-        self._known_sharing(state)
-        if state["shared"]:
-            raise invalid(
-                "this is a shared album: delete or leave it in the Google Photos app (it changes the album for "
-                "everyone in it)"
-            )
-        self.state.take("write", 1)
-        self._write([album_payloads.DeleteAlbum([key])], action="delete_album", album=key, items=0)
-        gone = self._one(payloads.GetAlbumPage(key, auth_key=self._album_auth.get(key)), required=False) is None
-        with self._lock:
-            self._album_shared.pop(key, None)
-            self._album_auth.pop(key, None)
-            self._created_albums.pop(key, None)
-        album = {"id": key, "title": state.get("title"), "count": state.get("count")}
-        return {"album": album, "deleted": gone, "freshness": self._freshness()}
+
+        def run(phase: _MutationPhase) -> dict[str, Any]:
+            key = _album_key(album_id)
+            state = self._album_state(key, fresh=True)
+            self._known_sharing(state)
+            if state["shared"]:
+                raise invalid(
+                    "this is a shared album: delete or leave it in the Google Photos app (it changes the album for "
+                    "everyone in it)"
+                )
+            self.state.take("write", 1)
+            auth_key = self._album_auth.get(key)
+            phase.write_attempted()
+            self._write([album_payloads.DeleteAlbum([key])], action="delete_album", album=key, items=0)
+            with self._lock:
+                self._album_shared.pop(key, None)
+                self._album_auth.pop(key, None)
+                self._created_albums.pop(key, None)
+            phase.read_back()
+            data = self._one(payloads.GetAlbumPage(key, auth_key=auth_key), required=False)
+            if data is not None:
+                self._album_page(data, key, strict=True)
+            gone = data is None
+            album = {"id": key, "title": state.get("title"), "count": state.get("count")}
+            return {"album": album, "deleted": gone, "freshness": self._freshness()}
+
+        return self._run_mutation(run)
 
     # -- the trash -----------------------------------------------------------------------------------------------
 
     def trash(self, ids: list[str]) -> dict[str, Any]:
         """Move up to 50 items (ids from search or list) to the trash, where Google keeps them 60 days; read back from
         the trash. Ids that are not items of this library are left alone (not_found)."""
-        keys = check_ids(ids, TRASH_MAX)
-        found = self._dedup_keys(keys)
-        if not found:
-            raise invalid("none of these ids is an item of this library: use ids from photos_search or photos_list")
-        dedups = {k: dedup for k, (_, dedup) in found.items()}
-        self.state.take("write", len(dedups))
-        self._write([trash_payloads.MoveToTrash(list(dedups.values()))], action="trash", album=None, items=len(dedups))
-        in_trash = self._find_in_trash(list(dedups))
-        return {
-            "requested": len(keys),
-            "trashed": len(in_trash),
-            "not_found": [k for k in keys if k not in found],
-            "items": [{"id": k, "url": PHOTO_URL.format(k), "in_trash": k in in_trash} for k in dedups],
-            "freshness": self._freshness(),
-        }
+
+        def run(phase: _MutationPhase) -> dict[str, Any]:
+            keys = check_ids(ids, TRASH_MAX)
+            found = self._dedup_keys(keys)
+            if not found:
+                raise invalid("none of these ids is an item of this library: use ids from photos_search or photos_list")
+            dedups = {k: dedup for k, (_, dedup) in found.items()}
+            self.state.take("write", len(dedups))
+            phase.write_attempted()
+            self._write(
+                [trash_payloads.MoveToTrash(list(dedups.values()))], action="trash", album=None, items=len(dedups)
+            )
+            phase.read_back()
+            in_trash = self._find_in_trash(list(dedups))
+            return {
+                "requested": len(keys),
+                "trashed": len(in_trash),
+                "not_found": [k for k in keys if k not in found],
+                "items": [{"id": k, "url": PHOTO_URL.format(k), "in_trash": k in in_trash} for k in dedups],
+                "freshness": self._freshness(),
+            }
+
+        return self._run_mutation(run)
 
     def restore(self, ids: list[str]) -> dict[str, Any]:
         """Bring up to 50 items back from the trash (ids as photos_list(source=trash) gives them)."""
-        keys = check_ids(ids, TRASH_MAX)
-        found = self._find_in_trash(keys)
-        dedups = {k: r.dedup_key for k, r in found.items() if r.dedup_key}
-        if not dedups:
-            raise invalid("none of these ids is in the trash: photos_list(source=trash) lists it")
-        self.state.take("write", len(dedups))
-        payload = trash_payloads.RestoreFromTrash(list(dedups.values()))
-        self._write([payload], action="restore", album=None, items=len(dedups))
-        still = self._find_in_trash(list(dedups))
-        return {
-            "requested": len(keys),
-            "restored": len(dedups) - len(still),
-            "not_in_trash": [k for k in keys if k not in dedups],
-            "items": [{"id": k, "url": PHOTO_URL.format(k), "restored": k not in still} for k in dedups],
-            "freshness": self._freshness(),
-        }
+
+        def run(phase: _MutationPhase) -> dict[str, Any]:
+            keys = check_ids(ids, TRASH_MAX)
+            found = self._find_in_trash(keys)
+            dedups = {k: r.dedup_key for k, r in found.items() if r.dedup_key}
+            if not dedups:
+                raise invalid("none of these ids is in the trash: photos_list(source=trash) lists it")
+            self.state.take("write", len(dedups))
+            payload = trash_payloads.RestoreFromTrash(list(dedups.values()))
+            phase.write_attempted()
+            self._write([payload], action="restore", album=None, items=len(dedups))
+            phase.read_back()
+            still = self._find_in_trash(list(dedups), require_complete=True)
+            return {
+                "requested": len(keys),
+                "restored": len(dedups) - len(still),
+                "not_in_trash": [k for k in keys if k not in dedups],
+                "items": [{"id": k, "url": PHOTO_URL.format(k), "restored": k not in still} for k in dedups],
+                "freshness": self._freshness(),
+            }
+
+        return self._run_mutation(run)
 
     def _dedup_keys(self, keys: list[str]) -> dict[str, tuple[rpc.ItemInfo, str]]:
         """The items of this library among ``keys``, with the dedup keys the trash RPC takes (VrseUb, INFO_CHUNK to a
@@ -840,13 +973,13 @@ class PhotosService:
                     found[k] = (info, info.dedup_key)
         return {k: found[k] for k in keys if k in found}
 
-    def _find_in_trash(self, keys: list[str]) -> dict[str, rpc.RawItem]:
+    def _find_in_trash(self, keys: list[str], *, require_complete: bool = False) -> dict[str, rpc.RawItem]:
         """The ``keys`` the trash holds (TRASH_SCAN_PAGES pages at most, most recently deleted first)."""
         remaining = set(keys)
         found: dict[str, rpc.RawItem] = {}
         token: str | None = None
         for _ in range(TRASH_SCAN_PAGES):
-            page = rpc.parse_library_page(self._one(payloads.GetTrashPage(page_id=token), required=True))
+            page = rpc.parse_library_page(self._one(payloads.GetTrashPage(page_id=token), required=True), strict=True)
             for item in page.items:
                 if item.media_key in remaining:
                     found[item.media_key] = item
@@ -854,6 +987,8 @@ class PhotosService:
             token = page.next_token
             if not remaining or not token:
                 break
+        if require_complete and remaining and token:
+            raise PhotosError("schema_changed", log_detail="trash read-back hit page limit with more pages")
         return {k: found[k] for k in keys if k in found}
 
     # -- uploads -------------------------------------------------------------------------------------------------
@@ -936,8 +1071,7 @@ class PhotosService:
             if exc.code == "outcome_unknown":
                 self._forget_pages()
             raise exc from None
-        by_id = {r.payload_id: r for r in results}
-        data = [by_id[p.payload_id].data if p.payload_id in by_id else None for p in requests]
+        data = self._match_results(requests, results)
         self._forget_pages()
         if any(d is None for d in data) and action in ("create", "upload", "trash", "restore", "delete_album"):
             self.state.audit({"action": action, "album": album, "items": items, "outcome": "refused"})
@@ -956,7 +1090,7 @@ class PhotosService:
         data = self._one(payloads.GetAlbumPage(key, auth_key=self._album_auth.get(key)), required=False)
         if data is None:
             raise PhotosError("item_unavailable", log_detail="album page missing")
-        page = self._album_page(data, key)
+        page = self._album_page(data, key, strict=True)
         if page.auth_key:
             with self._lock:
                 self._album_auth.setdefault(key, page.auth_key)
@@ -1011,7 +1145,7 @@ class PhotosService:
                 if self._conditional:
                     raise PhotosError("schema_changed", log_detail="conditional album page missing")
                 break
-            page = self._album_page(data, key)
+            page = self._album_page(data, key, strict=True)
             for item in page.items:
                 if item.media_key in remaining:
                     found[item.media_key] = item
@@ -1274,11 +1408,26 @@ class PhotosService:
 
     # -- internals: RPCs ----------------------------------------------------------------
 
+    @staticmethod
+    def _match_results(requests: Sequence[Payload], results: Sequence[RpcResult]) -> list[Any]:
+        expected = {p.payload_id: p.rpcid for p in requests}
+        by_id: dict[str, RpcResult] = {}
+        for r in results:
+            if r.payload_id not in expected:
+                raise PhotosError("schema_changed", log_detail=f"unexpected rpc result id for {r.rpcid}")
+            if r.rpcid != expected[r.payload_id]:
+                raise PhotosError("schema_changed", log_detail=f"mismatched rpc result for {expected[r.payload_id]}")
+            if r.payload_id in by_id:
+                raise PhotosError("schema_changed", log_detail=f"duplicate rpc result for {r.rpcid}")
+            by_id[r.payload_id] = r
+        if len(by_id) != len(requests):
+            raise PhotosError("schema_changed", log_detail="missing rpc result in batch response")
+        return [by_id[p.payload_id].data for p in requests]
+
     def _rpc(self, *requests: Payload) -> list[Any]:
         """One batchexecute POST; data per payload in order, None where that RPC failed."""
         results = self._t.rpc(list(requests))
-        by_id = {r.payload_id: r for r in results}
-        return [by_id[p.payload_id].data if p.payload_id in by_id else None for p in requests]
+        return self._match_results(requests, results)
 
     def _one(self, payload: Payload, *, required: bool) -> Any:
         (data,) = self._rpc(payload)

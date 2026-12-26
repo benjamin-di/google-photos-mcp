@@ -21,6 +21,7 @@ there and are never written back.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -51,6 +52,7 @@ _TEMPLATE_NAMES = frozenset(
 _TEMPLATE_PREFIXES = ("sec-ch-ua", "sec-fetch-")
 _HEADER_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 _CHROME_MAJOR = re.compile(r"\bChrome/(\d+)\.")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 Template = tuple[tuple[str, str], ...]
 # Cookie scopes the snapshot may carry; rows for any other domain are ignored.
 COOKIE_DOMAINS = frozenset({"google.com", "photos.google.com", "photos.fife.usercontent.google.com"})
@@ -208,6 +210,7 @@ class Snapshot:
     cookies: CookieStore
     headers: dict[str, Template] = field(default_factory=dict)  # per kind, ordered
     schema: int = SCHEMA
+    cookies_sha256: str | None = None
 
     def describe(self, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
@@ -258,7 +261,12 @@ def parse_meta(raw: Any) -> dict[str, Any]:
         if not ua_major or int(ua_major.group(1)) != major:
             raise ValueError("chromium_major must match the user_agent")
         headers = _parse_templates(raw.get("headers"), user_agent, generation)
-    return {
+    cookies_sha256 = raw.get("cookies_sha256")
+    if cookies_sha256 is not None and (
+        not isinstance(cookies_sha256, str) or not _SHA256_HEX.fullmatch(cookies_sha256)
+    ):
+        raise ValueError("cookies_sha256 must be a sha256 hex digest")
+    parsed: dict[str, Any] = {
         "generation": generation,
         "email": email.strip().lower(),
         "account_index": 0,
@@ -268,6 +276,9 @@ def parse_meta(raw: Any) -> dict[str, Any]:
         "headers": headers,
         "schema": schema,
     }
+    if cookies_sha256 is not None:
+        parsed["cookies_sha256"] = cookies_sha256
+    return parsed
 
 
 def template_name_allowed(name: str, kind: str) -> bool:
@@ -489,33 +500,47 @@ def synthesise_templates(user_agent: str) -> dict[str, Template]:
     }
 
 
-def _read_small(path: Path) -> str:
+def _read_small_bytes(path: Path) -> bytes:
     with open(path, "rb") as handle:
         data = handle.read(MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(f"{path.name} is too large")
-    return data.decode("utf-8")
+    return data
+
+
+def _read_small(path: Path) -> str:
+    return _read_small_bytes(path).decode("utf-8")
 
 
 def read_snapshot(directory: Path) -> Snapshot:
     """Read one consistent snapshot; ``session_unavailable`` when it is missing or malformed."""
     meta_path, cookies_path = directory / "meta.json", directory / "cookies.txt"
-    for _ in range(2):
+    mismatch = False
+    for _ in range(3):
         try:
-            before = os.stat(meta_path)
+            before_meta = os.stat(meta_path)
+            before_cookies = os.stat(cookies_path)
             meta = parse_meta(json.loads(_read_small(meta_path)))
-            cookies = parse_cookies_txt(_read_small(cookies_path))
-            after = os.stat(meta_path)
+            cookies_bytes = _read_small_bytes(cookies_path)
+            cookies = parse_cookies_txt(cookies_bytes.decode("utf-8"))
+            after_meta = os.stat(meta_path)
+            after_cookies = os.stat(cookies_path)
         except FileNotFoundError:
             raise PhotosError("session_unavailable", log_detail="snapshot file missing") from None
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             raise PhotosError("session_unavailable", log_detail=f"snapshot unreadable: {_safe(exc)}") from None
-        if _stat_key(before) != _stat_key(after):
+        if _stat_key(before_meta) != _stat_key(after_meta) or _stat_key(before_cookies) != _stat_key(after_cookies):
+            mismatch = False
             continue  # the exporter published while we read; read again
+        expected_sha256 = meta.get("cookies_sha256")
+        if expected_sha256 is not None and hashlib.sha256(cookies_bytes).hexdigest() != expected_sha256:
+            mismatch = True
+            continue  # torn cookies.txt/meta.json pair; retry then fail cleanly
         if not cookies:
             raise PhotosError("session_unavailable", log_detail="snapshot has no usable cookies")
         return Snapshot(cookies=CookieStore(cookies), **meta)
-    raise PhotosError("session_unavailable", log_detail="snapshot changed twice while reading")
+    detail = "snapshot cookies checksum mismatch" if mismatch else "snapshot changed repeatedly while reading"
+    raise PhotosError("session_unavailable", log_detail=detail)
 
 
 def _safe(exc: BaseException) -> str:

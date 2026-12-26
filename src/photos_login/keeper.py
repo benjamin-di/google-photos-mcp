@@ -11,19 +11,25 @@ snapshot and tries again after 10 minutes. The keeper never signs in: it holds n
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
+import math
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from signin_window.sessions import refresh_due
 
 from photos_mcp.connection_controls import ConnectionAdmission, ConnectionSuspended, PublicationGuard
 from photos_mcp.errors import PhotosError
-from photos_mcp.session_export import ExportError, unpublish
+from photos_mcp.session_export import ExportError, published_generation, unpublish
 
 from . import window
 from .profiles import ERROR, SIGNED_IN, SIGNED_OUT, Paths
@@ -41,6 +47,62 @@ ENDED_AT_ONCE = frozenset({"account_mismatch"})  # another Google account: the p
 
 # (profile, session_dir, env, email, min_generation) -> export result
 Refresher = Callable[..., dict[str, Any]]
+
+
+def _write_private_bytes(path: Path, data: bytes) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _seal_legacy_meta(target_dir: Path) -> None:
+    """Ensure no legacy meta.json (without cookies_sha256) remains on disk before cookies.txt is
+    replaced: seal it in place with the existing cookies.txt digest when possible, withdraw an
+    orphaned/corrupt legacy meta.json when cookies.txt is absent, and fail closed on I/O errors."""
+    meta_path, cookies_path = target_dir / "meta.json", target_dir / "cookies.txt"
+    try:
+        raw_meta = meta_path.read_bytes()
+    except FileNotFoundError:
+        return
+    try:
+        existing = json.loads(raw_meta.decode("utf-8"))
+    except ValueError:
+        meta_path.unlink(missing_ok=True)
+        return
+    if not isinstance(existing, dict):
+        meta_path.unlink(missing_ok=True)
+        return
+    digest = existing.get("cookies_sha256")
+    if isinstance(digest, str) and digest:
+        return
+    try:
+        old_cookies = cookies_path.read_bytes()
+    except FileNotFoundError:
+        meta_path.unlink(missing_ok=True)
+        return
+    sealed = {**existing, "cookies_sha256": hashlib.sha256(old_cookies).hexdigest()}
+    _write_private_bytes(meta_path, (json.dumps(sealed, indent=2) + "\n").encode("utf-8"))
+
+
+def publish_staged(staging_dir: Path, target_dir: Path) -> None:
+    """Publish a staged cookies.txt/meta.json pair atomically into target_dir (cookies first, meta last)."""
+    cookies_path, meta_path = staging_dir / "cookies.txt", staging_dir / "meta.json"
+    if not (cookies_path.is_file() and meta_path.is_file()):
+        raise RuntimeError("staged snapshot is incomplete")
+    cookies_bytes = cookies_path.read_bytes()
+    meta_bytes = meta_path.read_bytes()
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _seal_legacy_meta(target_dir)
+    _write_private_bytes(target_dir / "cookies.txt", cookies_bytes)
+    _write_private_bytes(target_dir / "meta.json", meta_bytes)
 
 
 class Keeper:
@@ -77,7 +139,7 @@ class Keeper:
     def due(self, account: str) -> bool:
         data = self.paths.keeper(account) or {}
         checked = data.get("checked_at")
-        if not isinstance(checked, int | float):
+        if isinstance(checked, bool) or not isinstance(checked, int | float) or not math.isfinite(checked):
             return True
         with self._lock:
             requested = account in self._requested
@@ -91,8 +153,11 @@ class Keeper:
 
     def round(self) -> None:
         for account in self.paths.kept():
-            if self.due(account):
-                self.refresh_one(account)
+            try:
+                if self.due(account):
+                    self.refresh_one(account)
+            except Exception as exc:
+                log.error("keeper: account %s round failed (%s)", account, type(exc).__name__)
 
     def refresh_one(self, account: str) -> str | None:
         from photos_mcp.deployment import Busy
@@ -135,29 +200,74 @@ class Keeper:
             return None
         with self._lock:
             self._requested.discard(account)
+        staging_base: Path | None = None
+        staging_root: Path | None = None
+        min_gen = max(self.paths.generation(account), published_generation(self.paths.session(account)))
         try:
-            result = self._refresher(
-                profile=self.paths.profile(account),
-                session_dir=self.paths.session(account),
-                email=email,
-                min_generation=self.paths.generation(account),
-            )
-            state, error, generation = SIGNED_IN, None, int(result["generation"])
-        except ExportError as exc:
-            seen_before = data.get("state") == ERROR and data.get("error") in SIGNED_OUT_CODES
-            state = SIGNED_OUT if exc.code in ENDED_AT_ONCE or (exc.code in SIGNED_OUT_CODES and seen_before) else ERROR
-            error, generation = exc.code, None
-        except Exception as exc:
-            state, error, generation = ERROR, "failed", None
-            log.error("keeper: account %s crashed (%s)", account, type(exc).__name__)
-        # Keep success, errors and withdrawal inside the browser lock. A disconnect
-        # may already have closed admission while it waits for this refresh to drain.
-        with guard.status(epoch) if guard else nullcontext():
-            if state == SIGNED_OUT:
-                unpublish(self.paths.session(account))
-            self.paths.record(account, state, generation=generation, error=error, clock=self._clock)
-        log.info("keeper: account %s checked (%s)", account, state)
-        return state
+            try:
+                self.paths.sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (self.paths.sessions / ".staging").mkdir(mode=0o700, exist_ok=True)
+                staging_base = self.paths.staging(account)
+                staging_base.mkdir(mode=0o700, exist_ok=True)
+                staging_root = Path(tempfile.mkdtemp(prefix="run-", dir=staging_base))
+                staging_dir = staging_root / account
+                result = self._refresher(
+                    profile=self.paths.profile(account),
+                    session_dir=staging_dir,
+                    email=email,
+                    min_generation=min_gen,
+                )
+                state, error, generation = SIGNED_IN, None, int(result["generation"])
+            except ExportError as exc:
+                seen_before = data.get("state") == ERROR and data.get("error") in SIGNED_OUT_CODES
+                state = (
+                    SIGNED_OUT if exc.code in ENDED_AT_ONCE or (exc.code in SIGNED_OUT_CODES and seen_before) else ERROR
+                )
+                error, generation = exc.code, None
+            except Exception as exc:
+                state, error, generation = ERROR, "failed", None
+                log.error("keeper: account %s crashed (%s)", account, type(exc).__name__)
+            # Keep success, errors and withdrawal inside the browser lock and epoch fence.
+            # A disconnect may already have rotated the epoch while this refresh ran.
+            if state == SIGNED_IN:
+                boundary = guard.snapshot(epoch) if guard else nullcontext()
+                try:
+                    with boundary:
+                        publish_staged(staging_dir, self.paths.session(account))
+                        self.paths.record(account, state, generation=generation, error=error, clock=self._clock)
+                except ConnectionSuspended:
+                    raise
+                except Exception as exc:
+                    state, error, generation = ERROR, "failed", None
+                    log.error("keeper: account %s publish failed (%s)", account, type(exc).__name__)
+                    status_boundary = guard.status(epoch) if guard else nullcontext()
+                    try:
+                        with status_boundary:
+                            self.paths.record(account, state, generation=generation, error=error, clock=self._clock)
+                    except ConnectionSuspended:
+                        raise
+                    except Exception as rec_exc:
+                        log.error("keeper: account %s status record failed (%s)", account, type(rec_exc).__name__)
+            else:
+                boundary = guard.status(epoch) if guard else nullcontext()
+                try:
+                    with boundary:
+                        if state == SIGNED_OUT:
+                            unpublish(self.paths.session(account))
+                        self.paths.record(account, state, generation=generation, error=error, clock=self._clock)
+                except ConnectionSuspended:
+                    raise
+                except Exception as exc:
+                    state = ERROR
+                    log.error("keeper: account %s status update failed (%s)", account, type(exc).__name__)
+            log.info("keeper: account %s checked (%s)", account, state)
+            return state
+        finally:
+            if staging_root is not None:
+                shutil.rmtree(staging_root, ignore_errors=True)
+            if staging_base is not None:
+                with contextlib.suppress(OSError):
+                    staging_base.rmdir()
 
     def _refresh(self, *, profile, session_dir, email, min_generation) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         width, height = window.LAYOUTS["desktop"]

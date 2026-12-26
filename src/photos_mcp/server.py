@@ -22,9 +22,8 @@ import functools
 import json
 import logging
 import os
-import sqlite3
 import sys
-import threading
+import threading  # noqa: F401
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -46,31 +45,20 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount
 
 from . import __version__, accounts, fetch, frames, logs
-from .accounts import Account
 from .auth import PROXY_CLIENT, AuthError, bearer_auth_from_env
 from .build_pages import view_html
-from .cache import ThumbCache
 from .client import AGENT_INPUT_CODES, PhotosService
 from .config import ConfigError, Settings, StartupConfigError
 from .connect import ConnectFlow
-from .connection_controls import ConnectionAdmission, publication_pending
+from .connection_controls import ConnectionAdmission
 from .connections import Connections
-from .connections_auth import BrowserStore, ConnectionsConfig
+from .connections_auth import ConnectionsConfig
 from .downloads import DownloadLinks
 from .errors import PhotosError, invalid
-from .login_client import LoginClient, LoginUnavailable, RoutedLoginClient
-from .session import SessionReader, read_snapshot
-from .state import StateStore
-from .transport import (
-    IMAGE_CONCURRENCY,
-    IMAGE_JITTER,
-    IMAGE_MIN_INTERVAL,
-    MEDIA_CONCURRENCY,
-    UPLOAD_CONCURRENCY,
-    CurlSender,
-    GoogleTransport,
-    Pacer,
-)
+from .login_client import LoginClient
+from .registry import Accounts
+from .session import read_snapshot
+from .transport import UPLOAD_CONCURRENCY
 from .upload import Gate, Staging
 from .uploads import UploadLinks
 
@@ -177,194 +165,6 @@ class TypedArgumentErrors(Middleware):
             detail = _argument_detail(cause) if isinstance(cause, PydanticValidationError) else "invalid arguments"
             error = PhotosError("invalid_argument", detail)
             raise ToolError(_json({"error": error.payload()}), log_level=logging.INFO) from None
-
-
-class Accounts:
-    """The default account's service, and one per further account (``accounts``), built on first use and rebuilt
-    when the operator changes the account or its first sign-in binds it. All share the default account's pacers and
-    breaker; the default account's budgets are what the further accounts' shares leave."""
-
-    def __init__(
-        self,
-        default: PhotosService,
-        settings: Settings | None = None,
-        *,
-        sender_factory: Callable[..., Any] = CurlSender,
-        login: LoginClient | None = None,
-    ) -> None:
-        self.default = default
-        self.settings = settings  # None: one account only (a server built around one service)
-        self.login = login
-        # Explicit custody assertion: every publisher of this native account uses
-        # the same durable PublicationGuard. Standalone/further accounts cannot opt in.
-        self.conditional_native_account = os.environ.get("PHOTOS_CONDITIONAL_NATIVE_ACCOUNT")
-        self.account_access = None
-        self.admission = None
-        if settings is not None:
-            folder = settings.state_dir / "connections"
-            marker = settings.state_dir / "connections-controls-initialized"
-            if (
-                os.environ.get("CONNECTIONS_REQUIRE_CONTROLS", "0") != "0"
-                or folder.exists()
-                or folder.is_symlink()
-                or marker.exists()
-                or marker.is_symlink()
-            ):
-                access = BrowserStore(folder)
-                self.account_access = lambda account: (
-                    not access.control(account)[1] and not publication_pending(access, account)
-                )
-                self.admission = ConnectionAdmission(access)
-        self._sender_factory = sender_factory
-        transport = getattr(default, "_t", None)
-        self.pacer = getattr(transport, "pacer", None) or Pacer()
-        self.image_pacer = getattr(transport, "image_pacer", None) or Pacer(
-            concurrency=IMAGE_CONCURRENCY, min_interval=IMAGE_MIN_INTERVAL, jitter=IMAGE_JITTER
-        )
-        self.upload_pacer = getattr(transport, "upload_pacer", None) or Pacer(concurrency=UPLOAD_CONCURRENCY)
-        self.media_pacer = getattr(transport, "media_pacer", None) or Pacer(concurrency=MEDIA_CONCURRENCY)
-        self._others: dict[str, tuple[Account, PhotosService]] = {}
-        self._lock = threading.Lock()
-
-    @classmethod
-    def from_settings(
-        cls, settings: Settings, *, login: LoginClient | None = None, sender_factory: Callable[..., Any] = CurlSender
-    ) -> Accounts:
-        if login is None and settings.login_url and settings.login_token:
-            if not settings.default_login_url:
-                raise ConfigError("Hosted connections require PHOTOS_DEFAULT_LOGIN_URL for the native default account")
-            login = LoginClient(settings.login_url, settings.login_token)
-            if settings.default_login_url:
-                login = RoutedLoginClient(
-                    login, LoginClient(settings.default_login_url, settings.login_token), settings.default_account
-                )
-        account = accounts.default(settings)
-        state = StateStore(
-            settings.state_dir,
-            rpc_budget=account.rpc_budget,
-            thumb_budget=account.thumb_budget,
-            budget_tz=settings.budget_tz,
-            write_budget=settings.daily_write_budget,
-        )
-        transport = GoogleTransport(
-            SessionReader(settings.session_dir),
-            state,
-            expected_email=settings.expected_email,
-            sender_factory=sender_factory,
-        )
-        service = PhotosService(
-            transport,
-            ThumbCache(settings.cache_dir, settings.cache_max_bytes),
-            account=account,
-            sign_in_links=settings.connect_enabled,
-        )
-        return cls(service, settings, sender_factory=sender_factory, login=login)
-
-    def get(self, account_id: str | None) -> PhotosService:
-        """The service of ``account_id`` (None: the default account). Unknown accounts are account_not_connected."""
-        settings = self.settings
-        if self.account_access is not None and not self.account_access(account_id or settings.default_account):
-            raise PhotosError("connection_disconnected", log_detail="connection suspended")
-        if settings is None:
-            if account_id is not None:
-                raise PhotosError("account_not_connected", log_detail="a one-account server")
-            return self.default
-        shares = accounts.shares(settings)
-        rest = accounts.default(settings, shares)
-        self.default.state.set_budgets(rpc_budget=rest.rpc_budget, thumb_budget=rest.thumb_budget)
-        if account_id is None or account_id == settings.default_account:
-            return self.default
-        try:
-            account = accounts.load(settings, account_id)  # account_not_connected when unknown
-            if account.email is None and accounts.bind_from_keeper(settings, account):
-                log.info("account %s bound to the address its sign-in proved", account_id)
-                account = accounts.load(settings, account_id)
-        except PhotosError:
-            with self._lock:
-                self._others.pop(account_id, None)  # removed: a later account of that name starts afresh
-            raise
-        with self._lock:
-            cached = self._others.get(account_id)
-            if cached is not None and (cached[0].email, cached[0].created_at) == (account.email, account.created_at):
-                cached[1].state.set_budgets(rpc_budget=account.rpc_budget, thumb_budget=account.thumb_budget)
-                return cached[1]
-            service = self._build(settings, account)
-            self._others[account_id] = (account, service)
-            return service
-
-    def operation(self, account_id):
-        account = account_id or (self.settings.default_account if self.settings else None)
-        return self.admission.operation(account) if self.admission else contextlib.nullcontext()
-
-    def revision(self, account_id):
-        account = account_id or (self.settings.default_account if self.settings else None)
-        return self.admission.store.control(account) if self.admission else None
-
-    def run(self, account_id, operation, *, expected_connection=None, connection_listing=False):
-        settings = self.settings
-        account = account_id or (settings.default_account if settings else None)
-        # Further-account and standalone exporters do not share the native publication fence.
-        supported = (
-            self.admission is not None
-            and settings is not None
-            and account == settings.default_account
-            and account == self.conditional_native_account
-            and bool(settings.default_login_url)
-            and self.admission.store.adopted(account)
-            and self.admission.store.control(account)[0] != "initial"
-        )
-        if expected_connection is not None and not supported:
-            raise PhotosError("connection_changed")
-        if supported and (connection_listing or expected_connection is not None):
-            scope = str(settings.session_dir) + "\0" + (settings.expected_email or "")
-            try:
-                with self.admission.bound_operation(account, scope, expected_connection) as token:
-                    # Concurrent unbound calls must not relabel old cached pages.
-                    service = self.get(account_id).fresh_view()
-                    result = operation(service)
-                    return {**result, "connection_epoch": token}
-            except sqlite3.OperationalError:
-                raise PhotosError("busy", log_detail="connection control database unavailable") from None
-        with self.operation(account_id):
-            return operation(self.get(account_id))
-
-    def _build(self, settings: Settings, account: Account) -> PhotosService:
-        state = StateStore(
-            account.state_dir,
-            rpc_budget=account.rpc_budget,
-            thumb_budget=account.thumb_budget,
-            budget_tz=settings.budget_tz,
-            breaker=self.default.state,
-            write_budget=settings.daily_write_budget,
-        )
-        transport = GoogleTransport(
-            SessionReader(account.session_dir, missing_code="not_signed_in"),
-            state,
-            expected_email=account.email,
-            sender_factory=self._sender_factory,
-            pacer=self.pacer,
-            image_pacer=self.image_pacer,
-            upload_pacer=self.upload_pacer,
-            media_pacer=self.media_pacer,
-            on_dead=lambda _generation, _code: self._ask_keeper(account.id),
-        )
-        cache = ThumbCache(account.state_dir / "cache", settings.cache_max_bytes)
-        return PhotosService(transport, cache, account=account, sign_in_links=settings.connect_enabled)
-
-    def _ask_keeper(self, account_id: str) -> None:
-        """Google ended a linked account's generation: ask the login service to look at its browser now, so the
-        person hears not_signed_in (and gets a link) soon instead of after the next hourly refresh."""
-        login = self.login
-        if login is None:
-            return
-
-        def ask() -> None:
-            try:
-                login.refresh(account_id)
-            except LoginUnavailable:
-                log.warning("the login service did not take a refresh for account %s", account_id)
-
-        threading.Thread(target=ask, daemon=True).start()
 
 
 def caller_account(header: str | None) -> str | None:
@@ -485,7 +285,14 @@ def create_server(
     downloads: DownloadLinks | None = None
     if settings is not None and settings.public_url:
         # Upload links (uploads.py): a page and a PUT address, outside the bearer like the sign-in links.
-        links = UploadLinks(settings, registry.get, gate, run_for=registry.run, revision_for=registry.revision)
+        links = UploadLinks(
+            settings,
+            registry.get,
+            gate,
+            run_for=registry.run,
+            revision_for=registry.revision,
+            account_count=registry.account_count,
+        )
         mcp._additional_http_routes.append(Mount("/uploads", app=links.app()))
         downloads = DownloadLinks(
             settings.public_url,

@@ -26,14 +26,22 @@ def detail_data():
     return ext, info
 
 
+def _detail_batch(ext, info):
+    def batch(_method, _url, _params, data):
+        requests = json.loads(parse_qs(data.decode() if isinstance(data, bytes) else data)["f.req"][0])[0]
+        responses = {"fDcn4b": ext, "VrseUb": info}
+        return ok(rpc_body(*(wrb(rpcid, responses.get(rpcid), pid) for rpcid, _, _, pid in requests)))
+
+    return batch
+
+
 def capture_server(registry, tmp_path, clock, ext, info):
     token = listing(registry)["connection_epoch"]
-    batch = rpc_body(wrb("fDcn4b", ext, "1"), wrb("VrseUb", info, "2"), wrb("VrseUb", info))
     transport, sender = make_transport(
         tmp_path,
         {
             PAGE: ok(app_page(), "text/html"),
-            BATCH: ok(batch),
+            BATCH: _detail_batch(ext, info),
             ("GET", "lh3.googleusercontent.com"): ok(make_image(400, 300), "image/jpeg"),
             ("GET", "photos.fife.usercontent.google.com"): ok(make_image(400, 300), "image/jpeg"),
         },
@@ -241,11 +249,10 @@ def test_conditional_capture_uses_replaced_credentials_not_warm_metadata_or_jpeg
         current = "replacement-photos-osid" in snapshot.cookies.header_for("photos.google.com", "/", clock())
         ext, info = detail_data()
         ext[0][2] = "new.jpg" if current else "old.jpg"
-        batch = rpc_body(wrb("fDcn4b", ext, "1"), wrb("VrseUb", info, "2"), wrb("VrseUb", info))
         result = FakeSender(
             {
                 PAGE: ok(app_page(), "text/html"),
-                BATCH: ok(batch),
+                BATCH: _detail_batch(ext, info),
                 ("GET", "photos.fife.usercontent.google.com"): ok(
                     make_image(600 if current else 400, 300), "image/jpeg"
                 ),

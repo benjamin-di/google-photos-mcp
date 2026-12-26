@@ -60,13 +60,20 @@ def start_params(require_policy: bool):  # type: ignore[no-untyped-def]
     def params(body: dict[str, Any]) -> dict[str, Any]:
         account, email = body.get("account"), body.get("email")
         taken = _emails(body.get("taken", []))
-        if not valid_id(account) or taken is None or (email is not None and not _emails([email])):
+        epoch = body.get("epoch")
+        bad_epoch = epoch is not None and (
+            not isinstance(epoch, str) or not epoch or len(epoch) > 128 or any(c.isspace() for c in epoch)
+        )
+        if not valid_id(account) or taken is None or (email is not None and not _emails([email])) or bad_epoch:
             raise ValueError("invalid")
         if require_policy and not policy_installed():
             log.error("no sign-in window: the managed Chromium policy is not installed (signin_window.browser)")
             raise ValueError("policy")
         email = email.strip().lower() if isinstance(email, str) else None
-        return {"account": account, "key": account, "email": email, "taken": taken}
+        out: dict[str, Any] = {"account": account, "key": account, "email": email, "taken": taken}
+        if epoch is not None:
+            out["epoch"] = epoch
+        return out
 
     return params
 

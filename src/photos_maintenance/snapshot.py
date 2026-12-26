@@ -23,12 +23,13 @@ treats a new ``meta.json`` generation as the commit point.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
 import stat
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -99,12 +100,13 @@ class SnapshotMeta:
     headers: Mapping[str, HeaderTemplate]
     account_index: int = 0
     schema: int = SNAPSHOT_SCHEMA
+    cookies_sha256: str | None = None
 
     def to_json(self) -> dict[str, object]:
         validate_header_templates(self.headers, user_agent=self.user_agent)
         if chromium_major(self.user_agent) != self.chromium_major:
             raise SnapshotError("chromium_major must match the user agent")
-        return {
+        payload: dict[str, object] = {
             "schema": self.schema,
             "generation": self.generation,
             "email": self.email,
@@ -112,8 +114,11 @@ class SnapshotMeta:
             "user_agent": self.user_agent,
             "chromium_major": self.chromium_major,
             "verified_at": format_utc(self.verified_at),
-            "headers": {kind: [[name, value] for name, value in self.headers[kind]] for kind in HEADER_KINDS},
         }
+        if self.cookies_sha256 is not None:
+            payload["cookies_sha256"] = self.cookies_sha256
+        payload["headers"] = {kind: [[name, value] for name, value in self.headers[kind]] for kind in HEADER_KINDS}
+        return payload
 
 
 def _header_allowed(kind: str, name: str) -> bool:
@@ -360,12 +365,44 @@ def stage_snapshot(
     staging = export_dir / f"{_STAGING_PREFIX}{uuid4().hex}"
     try:
         staging.mkdir(mode=0o700)
-        atomic_private_write(staging / COOKIES_FILE, render_cookies_txt(cookies))
+        cookies_bytes = render_cookies_txt(cookies)
+        digest = hashlib.sha256(cookies_bytes).hexdigest()
+        if meta.cookies_sha256 is None:
+            meta = replace(meta, cookies_sha256=digest)
+        elif meta.cookies_sha256 != digest:
+            raise SnapshotError("snapshot cookies_sha256 does not match cookies.txt")
+        atomic_private_write(staging / COOKIES_FILE, cookies_bytes)
         atomic_private_write(staging / META_FILE, render_meta(meta))
     except (OSError, PrivateStateError) as error:
         shutil.rmtree(staging, ignore_errors=True)
         raise SnapshotError("snapshot staging failed") from error
     return staging
+
+
+def _seal_legacy_meta(export_dir: Path, write: Callable[[Path, bytes], None]) -> None:
+    meta_path, cookies_path = export_dir / META_FILE, export_dir / COOKIES_FILE
+    try:
+        raw_meta = meta_path.read_bytes()
+    except FileNotFoundError:
+        return
+    try:
+        existing = json.loads(raw_meta.decode("utf-8"))
+    except ValueError:
+        meta_path.unlink(missing_ok=True)
+        return
+    if not isinstance(existing, dict):
+        meta_path.unlink(missing_ok=True)
+        return
+    digest = existing.get("cookies_sha256")
+    if isinstance(digest, str) and digest:
+        return
+    try:
+        old_cookies = cookies_path.read_bytes()
+    except FileNotFoundError:
+        meta_path.unlink(missing_ok=True)
+        return
+    sealed = {**existing, "cookies_sha256": hashlib.sha256(old_cookies).hexdigest()}
+    write(meta_path, (json.dumps(sealed, indent=2) + "\n").encode("utf-8"))
 
 
 def publish_snapshot(
@@ -383,6 +420,7 @@ def publish_snapshot(
 
     try:
         payloads = {name: (staging / name).read_bytes() for name in (COOKIES_FILE, META_FILE)}
+        _seal_legacy_meta(export_dir, write)
         for name in (COOKIES_FILE, META_FILE):
             write(export_dir / name, payloads[name])
     except (OSError, PrivateStateError) as error:

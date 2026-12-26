@@ -7,6 +7,7 @@ unit-tested against the recorded fixtures in ``tests/fixtures``.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
@@ -164,11 +165,16 @@ class RawItem:
     place: str | None = None
 
 
-def parse_item(raw: Any) -> RawItem:
+MEDIA_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,128}")
+
+
+def parse_item(raw: Any, *, strict: bool = False) -> RawItem:
     """One record of lcxiM / EzkLib / snAcKc (parser.py L40-65, parser.ts L36-59)."""
     media_key = field(raw, 0)
     if not isinstance(media_key, str) or not media_key:
         raise _bad("media item without a media key")
+    if strict and not MEDIA_ID_RE.fullmatch(media_key):
+        raise _bad("invalid media key")
     video = ext(raw, EXT_VIDEO)
     return RawItem(
         media_key=media_key,
@@ -188,9 +194,18 @@ def parse_item(raw: Any) -> RawItem:
     )
 
 
-def parse_items(raw_items: Any) -> list[RawItem]:
+def parse_items(raw_items: Any, *, strict: bool = False) -> list[RawItem]:
     if not isinstance(raw_items, list):
+        if strict:
+            raise _bad("unexpected items container")
         return []
+    if strict:
+        out: list[RawItem] = []
+        for raw in raw_items:
+            if not isinstance(raw, list):
+                raise _bad("unexpected item record")
+            out.append(parse_item(raw, strict=True))
+        return out
     return [parse_item(raw) for raw in raw_items if isinstance(raw, list)]
 
 
@@ -200,11 +215,16 @@ class RawPage:
     next_token: str | None
 
 
-def parse_library_page(data: Any) -> RawPage:
+def parse_library_page(data: Any, *, strict: bool = False) -> RawPage:
     """lcxiM and EzkLib: ``[items, next_page_id, …]``."""
     if not isinstance(data, list):
         raise _bad("unexpected library page shape")
-    return RawPage(items=parse_items(field(data, 0)), next_token=_token(field(data, 1)))
+    if strict and len(data) < 2:
+        raise _bad("truncated library page")
+    raw_token = field(data, 1)
+    if strict and raw_token is not None and not isinstance(raw_token, str):
+        raise _bad("unexpected page continuation token")
+    return RawPage(items=parse_items(field(data, 0), strict=strict), next_token=_token(raw_token))
 
 
 # --- albums ----------------------------------------------------------------------------------
@@ -252,13 +272,24 @@ def parse_album_record(raw: Any) -> RawAlbum | None:
     )
 
 
-def parse_albums_page(data: Any) -> tuple[list[RawAlbum], str | None]:
+def parse_albums_page(data: Any, *, strict: bool = False) -> tuple[list[RawAlbum], str | None]:
     """Z5xsfc: ``[albums, next_page_id, …]``."""
     if not isinstance(data, list):
         raise _bad("unexpected albums page shape")
-    records = field(data, 0, default=[])
+    raw_records = field(data, 0)
+    if raw_records is None:
+        if strict:
+            raise _bad("unexpected albums container")
+        records: list[Any] = []
+    elif not isinstance(raw_records, list):
+        raise _bad("unexpected albums container")
+    else:
+        records = raw_records
+    raw_token = field(data, 1)
+    if strict and raw_token is not None and not isinstance(raw_token, str):
+        raise _bad("unexpected albums continuation token")
     albums = [album for album in (parse_album_record(r) for r in records) if album is not None]
-    return albums, _token(field(data, 1))
+    return albums, _token(raw_token)
 
 
 @dataclass(frozen=True)

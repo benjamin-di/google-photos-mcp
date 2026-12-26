@@ -40,13 +40,15 @@ class Library(Albums):
                 k = payload.data[0]
                 if k in self.library or k in self.binned:
                     out.append(RpcResult("VrseUb", payload.payload_id, [record(k)]))
+                else:
+                    out.append(RpcResult("VrseUb", payload.payload_id, None))
             return out
         if payloads_[0].rpcid == "zy0IHe":
             payloads_[0].payload_id = "generic"
             return [RpcResult("zy0IHe", "generic", [[record(k) for k in reversed(self.binned)], None])]
         if payloads_[0].rpcid == "snAcKc" and payloads_[0].data[0] not in self.albums:
             payloads_[0].payload_id = "generic"
-            return []  # a deleted album: Google answers without data
+            return [RpcResult("snAcKc", "generic", None)]  # a deleted album: Google answers without data
         return super().rpc(payloads_)
 
     def write(self, payloads_):
@@ -58,7 +60,7 @@ class Library(Albums):
         self.writes.append([(p.rpcid, p.data) for p in payloads_])
         payloads_[0].payload_id = "generic"
         if self.refuse:
-            return []
+            return [RpcResult(rpcid, "generic", None)]
         if rpcid == "nV6Qv":
             for album, _, _ in payloads_[0].data[2]:
                 self.albums.pop(album, None)

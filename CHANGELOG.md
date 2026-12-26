@@ -3,6 +3,24 @@
 All notable changes are recorded here. This project follows
 Semantic Versioning.
 
+## [1.3.0] - 2026-12-26
+
+### Security
+
+- Bind reconnect and refresh custody to monotonic account epochs with account-scoped staging and publication fencing, and record SHA-256 cookie digests (`cookies_sha256`) on session snapshots so partial or stale writes cannot pair mismatched cookies and metadata.
+- Bind conditional pagination cursors to the active account connection epoch and reject ambiguous album identity, malformed RPC envelopes, and incomplete trash scans as `outcome_unknown` instead of false success.
+- Enforce aggregate server-wide daily write budgets across accounts alongside per-account caps.
+
+### Fixed
+
+- Verify the full previously delivered byte prefix before answering `206` download resumes, rotate client-facing ETags on full restarts so stale `If-Range` resumes cannot stitch mismatched versions, and enforce upload body deadlines with per-account upload slot fairness.
+- Harden thumbnail cache accounting with atomic digest-checked writes and isolate per-account keeper refresh and scheduling failures so one failing account cannot stall refreshes for other accounts.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with v1.2.1. No state migration is required.
+
 ## [1.2.1] - 2026-12-26
 
 ### Changed

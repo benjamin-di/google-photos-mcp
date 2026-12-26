@@ -6,6 +6,7 @@ passes the cap, the least recently used files go until it is back under 90 %.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -37,36 +38,61 @@ class ThumbCache:
         if self.max_bytes <= 0:
             return None
         jpeg_path, meta_path = self._paths(key, px)
-        try:
-            jpeg = jpeg_path.read_bytes()
-            meta = json.loads(meta_path.read_text())
-        except (OSError, ValueError):
-            return None
-        if not jpeg or not isinstance(meta, dict):
-            return None
-        try:
-            os.utime(jpeg_path)
-        except OSError:
-            pass
-        return jpeg, meta
+        with self._lock:
+            try:
+                jpeg = jpeg_path.read_bytes()
+                meta = json.loads(meta_path.read_text())
+            except (OSError, ValueError):
+                return None
+            if not jpeg or not isinstance(meta, dict):
+                return None
+            expected = meta.get("_jpeg_sha256")
+            if not isinstance(expected, str) or hashlib.sha256(jpeg).hexdigest() != expected:
+                for path in (jpeg_path, meta_path):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self._total = None
+                return None
+            meta = {k: v for k, v in meta.items() if k != "_jpeg_sha256"}
+            try:
+                os.utime(jpeg_path)
+            except OSError:
+                pass
+            return jpeg, meta
 
     def put(self, key: str, px: int, jpeg: bytes, meta: dict[str, Any]) -> None:
         if self.max_bytes <= 0:
             return
         jpeg_path, meta_path = self._paths(key, px)
-        try:
-            jpeg_path.parent.mkdir(parents=True, exist_ok=True)
-            meta_bytes = json.dumps(meta, separators=(",", ":")).encode()
-            _atomic_write(meta_path, meta_bytes)
-            _atomic_write(jpeg_path, jpeg)
-        except OSError as exc:
-            log.warning("thumbnail cache write failed (%s)", type(exc).__name__)
-            return
+        stored_meta = {**meta, "_jpeg_sha256": hashlib.sha256(jpeg).hexdigest()}
+        meta_bytes = json.dumps(stored_meta, separators=(",", ":")).encode()
         with self._lock:
+            old_bytes = 0
+            if self._total is not None:
+                for path in (jpeg_path, meta_path):
+                    try:
+                        old_bytes += path.stat().st_size
+                    except OSError:
+                        pass
+            try:
+                jpeg_path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write(jpeg_path, jpeg)
+                try:
+                    _atomic_write(meta_path, meta_bytes)
+                except OSError:
+                    jpeg_path.unlink(missing_ok=True)
+                    meta_path.unlink(missing_ok=True)
+                    raise
+            except OSError as exc:
+                log.warning("thumbnail cache write failed (%s)", type(exc).__name__)
+                self._total = None
+                return
             if self._total is None:
                 self._total = self._scan_total()
             else:
-                self._total += len(jpeg) + len(meta_bytes)
+                self._total = max(0, self._total - old_bytes) + len(jpeg) + len(meta_bytes)
             if self._total > self.max_bytes:
                 self._evict()
 
@@ -96,22 +122,40 @@ class ThumbCache:
 
     def _evict(self) -> None:
         target = int(self.max_bytes * 0.9)
-        files = sorted(f for f in self._files() if f[2].suffix == ".jpg")
-        total = self._scan_total()
-        for _, _, jpg in files:
+        entries = self._files()
+        total = sum(size for _, size, _ in entries)
+        sizes = {path: size for _, size, path in entries}
+        jpg_paths = {path for _, _, path in entries if path.suffix == ".jpg"}
+        # Sweep orphan .json metadata files whose paired .jpg is absent.
+        for _, size, path in entries:
+            if path.suffix == ".json" and path.with_suffix(".jpg") not in jpg_paths:
+                try:
+                    path.unlink()
+                    total -= size
+                except OSError:
+                    pass
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
+        jpgs = sorted(entry for entry in entries if entry[2].suffix == ".jpg")
+        for _, _, jpg in jpgs:
             if total <= target:
                 break
             for path in (jpg, jpg.with_suffix(".json")):
+                size = sizes.get(path)
+                if size is None:
+                    continue
                 try:
-                    total -= path.stat().st_size
                     path.unlink()
+                    total -= size
                 except OSError:
                     pass
             try:
                 jpg.parent.rmdir()  # only succeeds when empty
             except OSError:
                 pass
-        self._total = total
+        self._total = max(0, total)
 
 
 def _atomic_write(path: Path, data: bytes) -> None:

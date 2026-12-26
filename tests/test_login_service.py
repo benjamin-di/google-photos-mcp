@@ -36,8 +36,8 @@ def paths(tmp_path) -> Paths:
     return Paths(profiles=tmp_path / "profiles", sessions=tmp_path / "sessions")
 
 
-def snapshot(paths: Paths, account: str, generation: int) -> dict:
-    folder = paths.session(account)
+def snapshot(paths: Paths, account: str, generation: int, *, folder: Path | None = None) -> dict:
+    folder = folder or paths.session(account)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "cookies.txt").write_text(SAMPLE.read_text())
     write_meta(folder, generation, EMAIL)
@@ -68,7 +68,7 @@ class Script:
             raise self.outcome
         on_state("saving", "photos.google.com")
         self.saved.wait(5)
-        return snapshot(self.paths, account, min_generation + 1)
+        return snapshot(self.paths, account, min_generation + 1, folder=session_dir)
 
 
 def service(paths: Paths, script: Script, lock: threading.Lock | None = None, *, require_policy: bool = False):
@@ -332,7 +332,7 @@ def test_the_keeper_refreshes_hourly_and_counts_generations_on(paths):
 
     def refresher(**kw):
         calls.append(kw)
-        return snapshot(paths, "second", kw["min_generation"] + 1)
+        return snapshot(paths, "second", kw["min_generation"] + 1, folder=kw["session_dir"])
 
     keeper = Keeper(paths, threading.Lock(), refresher=refresher, clock=clock)
     keeper.round()
@@ -372,7 +372,7 @@ def test_a_signed_out_reading_after_a_good_one_starts_counting_again(paths):
         outcome = next(outcomes)
         if outcome:
             raise outcome
-        return snapshot(paths, "second", kw["min_generation"] + 1)
+        return snapshot(paths, "second", kw["min_generation"] + 1, folder=kw["session_dir"])
 
     keeper = Keeper(paths, threading.Lock(), refresher=refresher, clock=clock)
     assert [keeper.refresh_one("second") for _ in range(3)] == [ERROR, SIGNED_IN, ERROR]
@@ -511,7 +511,12 @@ def test_forget_after_refresh_lock_release_cannot_recreate_keeper_state(paths):
         def release(self):
             paths.forget("second")
 
-    keeper = Keeper(paths, ForgetOnRelease(), clock=clock, refresher=lambda **kw: snapshot(paths, "second", 4))
+    keeper = Keeper(
+        paths,
+        ForgetOnRelease(),
+        clock=clock,
+        refresher=lambda **kw: snapshot(paths, "second", 4, folder=kw["session_dir"]),
+    )
     assert keeper.refresh_one("second") == SIGNED_IN
     # The old success-after-release path recreated keeper.json after forget.
     assert not paths.session("second").exists()

@@ -23,6 +23,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -134,15 +135,69 @@ def _raw_shares(settings: Settings) -> dict[str, tuple[int, int]]:
     return out
 
 
+_shares_lock = threading.Lock()
+_shares_cache: dict[tuple[str, str, int, int], tuple[tuple[Any, ...], dict[str, tuple[int, int]]]] = {}
+
+
+def _stat_key(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _shares_fingerprint(settings: Settings) -> tuple[Any, ...]:
+    root = settings.state_dir / ACCOUNTS_DIR
+    root_stat = _stat_key(root)
+    control_stat = _stat_key(settings.state_dir / "connections" / "browser.sqlite3")
+    if root_stat is None:
+        return (None, control_stat, ())
+    entries: list[tuple[str, tuple[int, int, int] | None]] = []
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                name = entry.name
+                if valid_id(name) and name != settings.default_account:
+                    entries.append((name, _stat_key(Path(entry.path) / ACCOUNT_FILE)))
+    except OSError:
+        return (None, control_stat, ())
+    entries.sort(key=lambda item: item[0])
+    return (root_stat, control_stat, tuple(entries))
+
+
+def _invalidate_shares(settings: Settings) -> None:
+    state_dir = str(settings.state_dir)
+    with _shares_lock:
+        for key in [k for k in _shares_cache if k[0] == state_dir]:
+            _shares_cache.pop(key, None)
+
+
 def shares(settings: Settings) -> dict[str, tuple[int, int]]:
     """Each further account's (rpc, thumb) budget share in force; unreadable accounts count as nothing. If the
     totals were lowered below the shares, every share shrinks in proportion, so the server never spends more than
-    its totals."""
+    its totals. Stat-cached and invalidated on directory/account/control mtime+ino changes."""
+    cache_key = (
+        str(settings.state_dir),
+        settings.default_account,
+        settings.daily_rpc_budget,
+        settings.daily_thumb_budget,
+    )
+    fingerprint = _shares_fingerprint(settings)
+    with _shares_lock:
+        cached = _shares_cache.get(cache_key)
+        if cached is not None and cached[0] == fingerprint:
+            return dict(cached[1])
     raw = _raw_shares(settings)
     rpc_sum, thumb_sum = sum(r for r, _ in raw.values()), sum(t for _, t in raw.values())
     rpc_scale = min(1.0, settings.daily_rpc_budget / rpc_sum) if rpc_sum else 1.0
     thumb_scale = min(1.0, settings.daily_thumb_budget / thumb_sum) if thumb_sum else 1.0
-    return {k: (int(r * rpc_scale), int(t * thumb_scale)) for k, (r, t) in raw.items()}
+    result = {k: (int(r * rpc_scale), int(t * thumb_scale)) for k, (r, t) in raw.items()}
+    with _shares_lock:
+        if len(_shares_cache) >= 64:
+            _shares_cache.clear()
+        _shares_cache[cache_key] = (fingerprint, dict(result))
+    return result
 
 
 def default(settings: Settings, others: dict[str, tuple[int, int]] | None = None) -> Account:
@@ -210,7 +265,10 @@ def _serialized_update(operation):
     @functools.wraps(operation)
     def update(settings, *args, **kwargs):
         with exclusive_lock(settings.state_dir / "accounts.lock", timeout_seconds=30):
-            return operation(settings, *args, **kwargs)
+            try:
+                return operation(settings, *args, **kwargs)
+            finally:
+                _invalidate_shares(settings)
 
     return update
 

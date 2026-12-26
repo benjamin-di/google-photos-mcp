@@ -1142,13 +1142,42 @@ class GoogleTransport:
                 raise self._fail(ctx, "blocked", "captcha instead of an RPC response")
             raise PhotosError("upstream_error", log_detail="HTML instead of an RPC response")
         entries = parse_envelopes(text)
-        if not entries or all(entry[0] == "er" for entry in entries):
+        wrb_entries = [entry for entry in entries if entry[0] == "wrb.fr"]
+        if not wrb_entries:
             raise PhotosError("schema_changed", log_detail=f"no wrb.fr envelope for {rpcids}")
+        expected = {p.payload_id: p.rpcid for p in payloads}
+        for entry in wrb_entries:
+            if len(entry) < 3:
+                raise PhotosError("schema_changed", log_detail=f"truncated wrb.fr envelope for {rpcids}")
+            raw_payload = entry[2]
+            if raw_payload is None and len(entry) < 7:
+                raise PhotosError("schema_changed", log_detail=f"truncated wrb.fr null envelope for {rpcids}")
+            if raw_payload is not None and (not isinstance(raw_payload, str) or not raw_payload):
+                raise PhotosError("schema_changed", log_detail=f"malformed wrb.fr payload for {rpcids}")
+            if (
+                len(entry) > 6
+                and entry[6] is not None
+                and (not isinstance(entry[6], str) or (entry[6] and entry[6] not in expected))
+            ):
+                raise PhotosError("schema_changed", log_detail=f"mismatched envelope id for {rpcids}")
         try:
             responses = parse_api_response(text, payloads)
         except (ValueError, TypeError, IndexError):
             raise PhotosError("schema_changed", log_detail=f"undecodable envelope for {rpcids}") from None
-        return [RpcResult(r.rpcid, r.response_id, r.data if r.success else None) for r in responses]
+        by_id: dict[str, RpcResult] = {}
+        for r in responses:
+            if r.response_id not in expected:
+                raise PhotosError("schema_changed", log_detail=f"unexpected envelope id for {rpcids}")
+            if r.rpcid != expected[r.response_id]:
+                raise PhotosError("schema_changed", log_detail=f"mismatched rpcid for {rpcids}")
+            if r.response_id in by_id:
+                raise PhotosError("schema_changed", log_detail=f"duplicate envelope for {rpcids}")
+            if r.success and r.data is None:
+                raise PhotosError("schema_changed", log_detail=f"null JSON payload for {rpcids}")
+            by_id[r.response_id] = RpcResult(r.rpcid, r.response_id, r.data if r.success else None)
+        if len(by_id) != len(payloads):
+            raise PhotosError("schema_changed", log_detail=f"missing envelope for {rpcids}")
+        return [by_id[p.payload_id] for p in payloads]
 
     def _event(self, message: str, **fields: Any) -> None:
         logs.event(log, message, **fields)

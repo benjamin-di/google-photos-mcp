@@ -23,6 +23,7 @@ Every snapshot is read back with photos-mcp's own reader before it is published.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -148,6 +149,7 @@ def build_meta(
     user_agent: str,
     headers: Mapping[str, Template] | None,
     verified_at: datetime,
+    cookies_sha256: str | None = None,
 ) -> dict[str, Any]:
     """meta.json: schema 2 with ``headers`` (one ordered template per kind), else schema 1."""
     meta: dict[str, Any] = {
@@ -159,6 +161,8 @@ def build_meta(
         "chromium_major": chromium_major(user_agent),
         "verified_at": verified_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if cookies_sha256 is not None:
+        meta["cookies_sha256"] = cookies_sha256
     if headers:
         meta["headers"] = {kind: [list(pair) for pair in headers[kind]] for kind in HEADER_KINDS}
     return meta
@@ -221,7 +225,11 @@ def unpublish(out_dir: Path) -> None:
 def publish(out_dir: Path, cookies: list[Cookie], meta: dict[str, Any]) -> Path:
     """Check the pair with photos-mcp's reader, then write cookies.txt and meta.json last."""
     cookies_txt = render_cookies_txt(cookies)
-    meta_json = json.dumps(meta, indent=2) + "\n"
+    cookies_bytes = cookies_txt.encode("utf-8")
+    cookies_sha256 = hashlib.sha256(cookies_bytes).hexdigest()
+    meta_with_digest = {**meta, "cookies_sha256": cookies_sha256}
+    meta_json = json.dumps(meta_with_digest, indent=2) + "\n"
+    meta_bytes = meta_json.encode("utf-8")
     try:
         parse_meta(json.loads(meta_json))
         if not parse_cookies_txt(cookies_txt):
@@ -229,17 +237,45 @@ def publish(out_dir: Path, cookies: list[Cookie], meta: dict[str, Any]) -> Path:
     except ValueError as exc:
         raise ExportError(f"the snapshot would not be readable: {exc.args[0] if exc.args else exc}") from None
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _write_private(out_dir / "cookies.txt", cookies_txt)
-    _write_private(out_dir / "meta.json", meta_json)
+    _seal_legacy_meta(out_dir)
+    _write_private(out_dir / "cookies.txt", cookies_bytes)
+    _write_private(out_dir / "meta.json", meta_bytes)
     return out_dir
 
 
-def _write_private(path: Path, text: str) -> None:
+def _seal_legacy_meta(out_dir: Path) -> None:
+    meta_path, cookies_path = out_dir / "meta.json", out_dir / "cookies.txt"
+    try:
+        raw_meta = meta_path.read_bytes()
+    except FileNotFoundError:
+        return
+    try:
+        existing = json.loads(raw_meta.decode("utf-8"))
+    except ValueError:
+        meta_path.unlink(missing_ok=True)
+        return
+    if not isinstance(existing, dict):
+        meta_path.unlink(missing_ok=True)
+        return
+    digest = existing.get("cookies_sha256")
+    if isinstance(digest, str) and digest:
+        return
+    try:
+        old_cookies = cookies_path.read_bytes()
+    except FileNotFoundError:
+        meta_path.unlink(missing_ok=True)
+        return
+    sealed = {**existing, "cookies_sha256": hashlib.sha256(old_cookies).hexdigest()}
+    _write_private(meta_path, (json.dumps(sealed, indent=2) + "\n").encode("utf-8"))
+
+
+def _write_private(path: Path, data: bytes | str) -> None:
+    raw = data.encode("utf-8") if isinstance(data, str) else data
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
         os.chmod(tmp, 0o600)  # mkstemp creates 0600 on POSIX already; os.fchmod is POSIX-only before 3.13
-        with os.fdopen(fd, "w") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)

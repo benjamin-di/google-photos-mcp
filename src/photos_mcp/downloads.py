@@ -86,6 +86,19 @@ def disposition(name: str) -> str:
     return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
+def _header(head: HttpResponse, name: str) -> str | None:
+    value = head.headers.get(name)
+    if value is None:
+        for key, candidate in head.headers.items():
+            if key.lower() == name:
+                value = candidate
+                break
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 @dataclass(frozen=True)
 class Copy:
     account: str | None
@@ -99,6 +112,11 @@ class Copy:
     mime: str = "image/jpeg"
     etag: str | None = None  # set when every download gives the same bytes, so that a broken one can be resumed
     handed: bool = False  # all of it was sent: only a rest may still be asked for
+    upstream_etag: str | None = None
+    upstream_last_modified: str | None = None
+    upstream_content_type: str | None = None
+    prefix_checkpoints: tuple[tuple[int, str], ...] = ()
+    etag_rotated: bool = False
 
     def headers(self) -> dict[str, str]:
         return {**FILE_HEADERS, "Accept-Ranges": "bytes", "ETag": self.etag} if self.etag else FILE_HEADERS
@@ -107,7 +125,8 @@ class Copy:
         """Where a download goes on: 0 for all of it. Only "the rest from here" is answered in part."""
         ranges, conditions = request.headers.getlist("range"), request.headers.getlist("if-range")
         asked = RESUME.fullmatch(ranges[0]) if len(ranges) == 1 else None
-        if self.etag is None or asked is None or conditions not in ([], [self.etag]):
+        allowed = ([self.etag],) if self.etag_rotated else ([], [self.etag])
+        if self.etag is None or asked is None or conditions not in allowed:
             return 0
         start, end = int(asked[1]), asked[2]
         return start if end is None or int(end) >= max(start, self.size - 1) else 0
@@ -214,6 +233,20 @@ class OriginalResponse:
         self.fetch, self.guard, self.valid, self.finished = fetch, guard, valid, finished
         self.begin = begin
         self.answered = False
+        self.upstream_etag: str | None = None
+        self.upstream_last_modified: str | None = None
+        self.upstream_content_type: str | None = None
+        self._stream_hash = hashlib.sha256()
+        self._hashed = 0
+        self._next_checkpoint = PIECE
+        self._checkpoints: list[tuple[int, str]] = []
+
+    @property
+    def prefix_checkpoints(self) -> tuple[tuple[int, str], ...]:
+        out = list(self._checkpoints)
+        if self._hashed and (not out or out[-1][0] != self._hashed):
+            out.append((self._hashed, self._stream_hash.hexdigest()))
+        return tuple(out)
 
     async def __call__(self, scope, receive, send) -> None:
         if not self.begin():
@@ -293,6 +326,18 @@ class OriginalResponse:
             spool.close()
         return complete
 
+    def _hash_bytes(self, data: bytes) -> None:
+        view = memoryview(data)
+        pos = 0
+        while pos < len(view):
+            step = min(len(view) - pos, self._next_checkpoint - self._hashed)
+            self._stream_hash.update(view[pos : pos + step])
+            self._hashed += step
+            pos += step
+            if self._hashed == self._next_checkpoint:
+                self._checkpoints.append((self._hashed, self._stream_hash.hexdigest()))
+                self._next_checkpoint += PIECE
+
     async def _send(self, spool: Spool, left: Callable[[], bool], scope, receive, send) -> bool:
         """Whether the whole file was handed to a client that was still there."""
         while not await _in_thread(spool.ready):
@@ -308,11 +353,37 @@ class OriginalResponse:
         if length != self.copy.size:
             self.ended = "Google has another file now"  # it finished processing a video since, say
             return False
+        upstream_etag = _header(spool.head, "etag")
+        upstream_last_modified = _header(spool.head, "last-modified")
+        upstream_content_type = safe_mime(spool.head.content_type)
+        if self.start == 0:
+            self.upstream_etag = upstream_etag
+            self.upstream_last_modified = upstream_last_modified
+            self.upstream_content_type = upstream_content_type
+        else:
+            if (
+                (
+                    self.copy.upstream_content_type is not None
+                    and upstream_content_type != self.copy.upstream_content_type
+                )
+                or (self.copy.upstream_etag is not None and upstream_etag != self.copy.upstream_etag)
+                or (
+                    self.copy.upstream_last_modified is not None
+                    and upstream_last_modified != self.copy.upstream_last_modified
+                )
+            ):
+                self.ended = "Google has another file now"
+                return False
+            if not await self._verify_prefix(spool, left):
+                return False
+            self.upstream_etag = upstream_etag
+            self.upstream_last_modified = upstream_last_modified
+            self.upstream_content_type = upstream_content_type
         if not await _in_thread(self.valid) or left():
             return False
         headers = {
             **self.copy.headers(),
-            "Content-Type": safe_mime(spool.head.content_type),
+            "Content-Type": upstream_content_type,
             "Content-Disposition": disposition(self.copy.filename),
             "Content-Length": str(length - self.start),
         }
@@ -336,8 +407,48 @@ class OriginalResponse:
                 with anyio.fail_after(STALL):
                     await send({"type": "http.response.body", "body": piece, "more_body": offset < length})
                 self.sent += len(piece)
+                if piece and self._hashed == offset - len(piece):
+                    self._hash_bytes(piece)
             if offset == length:
                 return not left()
+
+    async def _verify_prefix(self, spool: Spool, left: Callable[[], bool]) -> bool:
+        checkpoints = self.copy.prefix_checkpoints
+        if not checkpoints:
+            # First try had no recorded prefix; hash up to self.start so later hops can still verify.
+            target = self.start
+            expected_digest: str | None = None
+        else:
+            has_upstream_validator = self.copy.upstream_etag is not None or self.copy.upstream_last_modified is not None
+            target, expected_digest = checkpoints[-1]
+            if target < self.start and not has_upstream_validator:
+                self.ended = "Google has another file now"
+                return False
+        # Read from 0 through max(target, self.start): verify expected_digest at target, and keep
+        # self._stream_hash synced through self.start so multi-hop resumes continue recording checkpoints.
+        verify_digest = hashlib.sha256()
+        stop_at = max(target, self.start)
+        offset = 0
+        while offset < stop_at:
+            piece = await _in_thread(spool.read, offset)
+            await anyio.lowlevel.checkpoint()
+            if left():
+                return False
+            if not piece:
+                if spool.done and spool.size <= offset:
+                    self.ended = "Google's side broke"
+                    return False
+                continue
+            chunk = piece[: stop_at - offset]
+            if offset < target:
+                verify_digest.update(chunk[: target - offset])
+            if offset < self.start:
+                self._hash_bytes(chunk[: self.start - offset])
+            offset += len(chunk)
+        if expected_digest is not None and verify_digest.hexdigest() != expected_digest:
+            self.ended = "Google has another file now"
+            return False
+        return True
 
 
 class DownloadLinks:
@@ -520,10 +631,22 @@ class DownloadLinks:
                     or token in self.running
                     or now.expires <= self.clock()
                     or (now.handed and not start)
+                    or (start > 0 and now.etag != copy.etag)
                     or len(running) >= MAX_RUNNING
                     or running.count(copy.account) >= ACCOUNT_RUNNING
                 ):
                     return False
+                if (
+                    start == 0
+                    and now.etag is not None
+                    and (now.upstream_content_type is not None or bool(now.prefix_checkpoints))
+                ):
+                    new_etag = f'"{secrets.token_hex(16)}"'
+                    while new_etag == now.etag:
+                        new_etag = f'"{secrets.token_hex(16)}"'
+                    response.copy = replace(now, etag=new_etag, etag_rotated=True)
+                else:
+                    response.copy = now
                 self.tries[token] = self.tries.get(token, 0) + 1
                 self.running.add(token)
                 return True
@@ -543,11 +666,24 @@ class DownloadLinks:
                 now = self.links.get(token)
                 if now is None:
                     return
-                if (complete and not copy.etag) or self.tries.get(token, 0) >= ORIGINAL_TRIES:
+                if (complete and not now.etag) or self.tries.get(token, 0) >= ORIGINAL_TRIES:
                     del self.links[token]
                 elif response.sent or complete:
                     expires = max(now.expires, self.clock() + TTL)
-                    self.links[token] = replace(now, expires=expires, handed=now.handed or complete)
+                    updates: dict[str, Any] = {"expires": expires, "handed": now.handed or complete}
+                    if start == 0 or now.upstream_content_type is None:
+                        updates["upstream_etag"] = response.upstream_etag
+                        updates["upstream_last_modified"] = response.upstream_last_modified
+                        updates["upstream_content_type"] = response.upstream_content_type
+                    if start == 0:
+                        updates["etag"] = response.copy.etag
+                        updates["etag_rotated"] = response.copy.etag_rotated
+                        updates["prefix_checkpoints"] = response.prefix_checkpoints
+                    elif response.prefix_checkpoints:
+                        prev_max = now.prefix_checkpoints[-1][0] if now.prefix_checkpoints else 0
+                        if response.prefix_checkpoints[-1][0] > prev_max:
+                            updates["prefix_checkpoints"] = response.prefix_checkpoints
+                    self.links[token] = replace(now, **updates)
 
         assert self.directory is not None
         response = OriginalResponse(

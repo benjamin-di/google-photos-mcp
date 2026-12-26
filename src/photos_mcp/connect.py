@@ -162,7 +162,7 @@ class ConnectFlow:
             return "failed"
         link.params.update(account=account.id, email=account.email,
                            taken=accounts.taken_emails(self.settings, account.id))  # fmt: skip
-        if account.id == self.settings.default_account and link.context:
+        if link.context and ":" in link.context.target:
             link.params["epoch"] = link.context.target.split(":", 1)[1]
         return None
 

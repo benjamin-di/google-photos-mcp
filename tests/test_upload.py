@@ -252,7 +252,8 @@ class Library(Albums):
     def rpc(self, payloads_):
         self.seen += [p.rpcid for p in payloads_]
         if payloads_[0].rpcid == "snAcKc" and payloads_[0].data[0] not in self.albums:
-            return []  # no such album: Google answers without data
+            payloads_[0].payload_id = "generic"
+            return [RpcResult("snAcKc", "generic", None)]  # no such album: Google answers without data
         if payloads_[0].rpcid == "swbisb":
             (wanted,) = payloads_[0].data[0]
             payloads_[0].payload_id = "generic"
@@ -355,7 +356,7 @@ def test_a_failed_album_step_still_reports_the_item(svc, library, tmp_path):
     def gone(payloads_):
         if payloads_[0].rpcid == "E1Cajb":
             payloads_[0].payload_id = "generic"
-            return []  # Google answers the add without data
+            return [RpcResult("E1Cajb", "generic", None)]  # Google answers the add without data
         return Library.write(library, payloads_)
 
     library.write = gone  # type: ignore[method-assign]
@@ -367,7 +368,7 @@ def test_a_failed_album_step_still_reports_the_item(svc, library, tmp_path):
 def test_google_refusing_the_item_and_an_unknown_outcome_are_reported(svc, library, tmp_path):
     def refused(payloads_):
         payloads_[0].payload_id = "generic"
-        return []
+        return [RpcResult(payloads_[0].rpcid, "generic", None)]
 
     library.write = refused  # type: ignore[method-assign]
     with pytest.raises(PhotosError) as caught:
